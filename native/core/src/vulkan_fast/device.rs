@@ -157,21 +157,19 @@ impl VulkanFastContext {
         preferred: vk::MemoryPropertyFlags,
     ) -> Hc4jResult<u32> {
         let count = self.mem_props.memory_type_count as usize;
-        for i in 0..count {
+        for (i, mem_type) in self.mem_props.memory_types.iter().enumerate().take(count) {
             if (type_bits & (1u32 << i)) == 0 {
                 continue;
             }
-            let flags = self.mem_props.memory_types[i].property_flags;
-            if flags.contains(required | preferred) {
+            if mem_type.property_flags.contains(required | preferred) {
                 return Ok(i as u32);
             }
         }
-        for i in 0..count {
+        for (i, mem_type) in self.mem_props.memory_types.iter().enumerate().take(count) {
             if (type_bits & (1u32 << i)) == 0 {
                 continue;
             }
-            let flags = self.mem_props.memory_types[i].property_flags;
-            if flags.contains(required) {
+            if mem_type.property_flags.contains(required) {
                 return Ok(i as u32);
             }
         }
