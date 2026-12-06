@@ -30,6 +30,7 @@ pub struct GenerationConfig {
     pub enable_auto_morph: bool,
     pub distributed_ranks: Option<u32>,
     pub host_cpu: HostCpuProfile,
+    pub profile: bool,
 }
 
 impl Default for GenerationConfig {
@@ -41,6 +42,7 @@ impl Default for GenerationConfig {
             enable_auto_morph: true,
             distributed_ranks: None,
             host_cpu: HostCpuProfile::disabled(),
+            profile: false,
         }
     }
 }
@@ -66,6 +68,8 @@ pub struct GenerationStats {
     pub split_kv_workers: usize,
     pub split_kv_uploaded_bytes: u64,
     pub kv_dtype: DType,
+    pub backend_name: String,
+    pub profile_summary: Option<String>,
 }
 
 /// 100% GPU stateful Transformer runner with VRAM-resident KV caches (`F16` by default when `head_dim % 2 == 0`).
@@ -912,6 +916,8 @@ impl LlmRunner {
             split_kv_workers,
             split_kv_uploaded_bytes: split_kv_uploaded_after.saturating_sub(split_kv_uploaded_before),
             kv_dtype: self.kv_dtype,
+            backend_name: "wgpu".to_owned(),
+            profile_summary: None,
         })
     }
 

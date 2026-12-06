@@ -1,0 +1,1197 @@
+//! Bare-metal `ash` Vulkan 1.3 / 1.2 direct-compute backend for ultra-low-overhead
+//! LLM inference and quantized GEMV/GEMM.
+
+pub mod device;
+pub mod memory;
+pub mod pipeline;
+pub mod shaders;
+pub mod shaders_ops;
+
+use std::sync::Arc;
+
+use ash::vk;
+
+use crate::kernels::quant::types::QuantType;
+use crate::{Hc4jError, Hc4jResult};
+
+pub use device::{VulkanFastCaps, VulkanFastContext, create_context, probe_caps};
+pub use memory::{FastBuf, copy_buffer_region_sync, copy_buffer_sync};
+pub use pipeline::{FastOpProfiler, MAX_PUSH_BYTES, ProfileStage, VulkanFastPipelines};
+
+/// Opaque Vulkan descriptor set handle re-exported so downstream crates (`hc4x-llm`)
+/// do not need a direct dependency on `ash`.
+pub type FastDescriptorSet = vk::DescriptorSet;
+
+use pipeline::BatchState;
+use shaders::{
+    CompileFlags, compile_wgsl_to_spv, wgsl_dequant_to_f16, wgsl_gemv_float,
+    wgsl_gemv_quant_dp4a, wgsl_gemv_quant_f32_fallback, wgsl_matmul_f32_f16_tiled,
+    wgsl_matmul_f32_f32_tiled, wgsl_quantize_q8_1,
+};
+use shaders_ops::{
+    wgsl_add_in_place, wgsl_argmax_stage1, wgsl_argmax_stage2, wgsl_attention_online_softmax,
+    wgsl_embedding, wgsl_gated_act_mul_sep, wgsl_gated_act_mul_split, wgsl_kv_append,
+    wgsl_residual_rms_norm, wgsl_rms_norm, wgsl_rope, wgsl_softcap_tanh, wgsl_split_qkv,
+};
+
+const STAGING_CHUNK_BYTES: usize = 32 * 1024 * 1024;
+
+/// Pipeline registry names for built-in `vulkan_fast` compute kernels.
+pub mod pipe_names {
+    use crate::kernels::quant::types::QuantType;
+
+    pub const QUANTIZE_Q8_1: &str = "quantize_q8_1";
+    pub const GEMV_F16: &str = "gemv_f16";
+    pub const GEMV_F32: &str = "gemv_f32";
+    pub const MATMUL_F32_F16: &str = "matmul_f32_f16";
+    pub const MATMUL_F32_F32: &str = "matmul_f32_f32";
+    pub const EMBEDDING: &str = "embedding";
+    pub const RMS_NORM: &str = "rms_norm";
+    pub const RESIDUAL_RMS_NORM: &str = "residual_rms_norm";
+    pub const ROPE: &str = "rope";
+    pub const KV_APPEND_F16: &str = "kv_append_f16";
+    pub const KV_APPEND_F32: &str = "kv_append_f32";
+    pub const ATTN_F16: &str = "attn_f16";
+    pub const ATTN_F32: &str = "attn_f32";
+    pub const GATED_SPLIT: &str = "gated_act_mul_split";
+    pub const GATED_SEP: &str = "gated_act_mul_sep";
+    pub const SPLIT_QKV: &str = "split_qkv";
+    pub const ADD_IN_PLACE: &str = "add_in_place";
+    pub const SOFTCAP_TANH: &str = "softcap_tanh";
+    pub const ARGMAX_STAGE1: &str = "argmax_stage1";
+    pub const ARGMAX_STAGE2: &str = "argmax_stage2";
+
+    pub fn gemv_dp4a(q: QuantType) -> &'static str {
+        match q {
+            QuantType::Q4_0 => "gemv_dp4a_q4_0",
+            QuantType::Q8_0 => "gemv_dp4a_q8_0",
+            QuantType::Q4_K => "gemv_dp4a_q4_k",
+            QuantType::Q6_K => "gemv_dp4a_q6_k",
+        }
+    }
+
+    pub fn gemv_f32_fb(q: QuantType) -> &'static str {
+        match q {
+            QuantType::Q4_0 => "gemv_fb_q4_0",
+            QuantType::Q8_0 => "gemv_fb_q8_0",
+            QuantType::Q4_K => "gemv_fb_q4_k",
+            QuantType::Q6_K => "gemv_fb_q6_k",
+        }
+    }
+
+    pub fn dequant_f16(q: QuantType) -> &'static str {
+        match q {
+            QuantType::Q4_0 => "dequant_f16_q4_0",
+            QuantType::Q8_0 => "dequant_f16_q8_0",
+            QuantType::Q4_K => "dequant_f16_q4_k",
+            QuantType::Q6_K => "dequant_f16_q6_k",
+        }
+    }
+}
+
+/// Returns `true` if the bare-metal `ash` Vulkan direct-compute backend can initialize on this host.
+pub fn is_available() -> bool {
+    probe_caps().is_ok()
+}
+
+/// High-level bare-metal Vulkan compute runtime holding one queue, reusable single
+/// command buffer, persistently mapped host staging & 4-byte argmax buffers, and cached
+/// SPIR-V compute pipelines.
+pub struct VulkanFastDevice {
+    ctx: Arc<VulkanFastContext>,
+    pipelines: VulkanFastPipelines,
+    staging_host: FastBuf,
+    argmax_host: FastBuf,
+    dummy_bias: FastBuf,
+    active_batch: Option<BatchState>,
+}
+
+impl VulkanFastDevice {
+    /// Initializes a bare-metal Vulkan device, staging/readback buffers, and compiles the
+    /// default compute pipelines gated by actual device capabilities.
+    pub fn new() -> Hc4jResult<Self> {
+        let ctx = create_context()?;
+        let pipelines = VulkanFastPipelines::new(Arc::clone(&ctx))?;
+        let staging_host = FastBuf::new_host_mapped(&ctx, STAGING_CHUNK_BYTES as u64)?;
+        let argmax_host = FastBuf::new_host_mapped(&ctx, 16)?;
+        let dummy_bias = FastBuf::new_device(&ctx, 16)?;
+
+        let mut dev = Self {
+            ctx,
+            pipelines,
+            staging_host,
+            argmax_host,
+            dummy_bias,
+            active_batch: None,
+        };
+        let zeros = [0u8; 16];
+        dev.upload_bytes(dev.dummy_bias.buffer, dev.dummy_bias.size, &zeros)?;
+        dev.precompile_llm_pipelines()?;
+        Ok(dev)
+    }
+
+    /// Initializes the device with precompiled pipelines without redundant upload helper calls.
+    pub fn init() -> Hc4jResult<Self> {
+        Self::new()
+    }
+
+    pub fn caps(&self) -> &VulkanFastCaps {
+        &self.ctx.caps
+    }
+
+    pub fn context(&self) -> &Arc<VulkanFastContext> {
+        &self.ctx
+    }
+
+    pub fn dummy_bias(&self) -> &FastBuf {
+        &self.dummy_bias
+    }
+
+    pub fn vram_allocated_bytes(&self) -> u64 {
+        self.ctx.vram_allocated_bytes()
+    }
+
+    pub fn host_allocated_bytes(&self) -> u64 {
+        self.ctx.host_allocated_bytes()
+    }
+
+    pub fn live_buffer_count(&self) -> u64 {
+        self.ctx.live_buffer_count()
+    }
+
+    pub fn pipeline_count(&self) -> usize {
+        self.pipelines.pipeline_count()
+    }
+
+    /// Allocates a `DEVICE_LOCAL` storage buffer of at least `bytes` bytes (rounded up to >= 16).
+    pub fn alloc_device(&self, bytes: u64) -> Hc4jResult<FastBuf> {
+        FastBuf::new_device(&self.ctx, bytes)
+    }
+
+    /// Allocates a persistently mapped `HOST_VISIBLE | HOST_COHERENT` buffer usable as storage/transfer.
+    pub fn alloc_host_mapped(&self, bytes: u64) -> Hc4jResult<FastBuf> {
+        FastBuf::new_host_mapped(&self.ctx, bytes)
+    }
+
+    /// Allocates and permanently writes a static descriptor set for `buffers` (bindings `0..N-1`).
+    pub fn alloc_descriptor_set(&mut self, buffers: &[&FastBuf]) -> Hc4jResult<vk::DescriptorSet> {
+        self.pipelines.alloc_static_descriptor_set(buffers)
+    }
+
+    /// Allocates a descriptor set for linear ops (`[A, W, Bias_or_Dummy, Out]`),
+    /// avoiding borrow-checker conflicts with `self.dummy_bias`.
+    pub fn alloc_linear_descriptor_set(
+        &mut self,
+        a: &FastBuf,
+        w: &FastBuf,
+        opt_bias: Option<&FastBuf>,
+        out: &FastBuf,
+        transient: bool,
+    ) -> Hc4jResult<vk::DescriptorSet> {
+        let bias = opt_bias.unwrap_or(&self.dummy_bias);
+        if transient {
+            self.pipelines.alloc_transient_descriptor_set(&[a, w, bias, out])
+        } else {
+            self.pipelines.alloc_static_descriptor_set(&[a, w, bias, out])
+        }
+    }
+
+    /// Allocates a transient descriptor set from the O(1)-resettable prefill pool.
+    pub fn alloc_transient_descriptor_set(&mut self, buffers: &[&FastBuf]) -> Hc4jResult<vk::DescriptorSet> {
+        self.pipelines.alloc_transient_descriptor_set(buffers)
+    }
+
+    /// Resets the transient prefill descriptor pool cleanly after fence completion.
+    pub fn reset_transient_pool(&mut self) -> Hc4jResult<()> {
+        self.pipelines.reset_transient_pool()
+    }
+
+    fn upload_bytes(&self, dst_buf: vk::Buffer, dst_size: u64, data: &[u8]) -> Hc4jResult<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        if (data.len() as u64) > dst_size {
+            return Err(Hc4jError::InvalidParam("upload_bytes exceeds destination buffer"));
+        }
+        let mut off = 0usize;
+        while off < data.len() {
+            let chunk = (data.len() - off).min(STAGING_CHUNK_BYTES);
+            self.staging_host.write_host_bytes(&data[off..off + chunk])?;
+            self.submit_copy_raw(
+                self.staging_host.buffer,
+                0,
+                dst_buf,
+                off as u64,
+                chunk as u64,
+            )?;
+            off += chunk;
+        }
+        Ok(())
+    }
+
+    /// Uploads raw bytes into a `DEVICE_LOCAL` `FastBuf` in streaming `32 MiB` staging chunks.
+    pub fn upload_buf_bytes(&self, dst: &FastBuf, data: &[u8]) -> Hc4jResult<()> {
+        self.upload_bytes(dst.buffer, dst.size, data)
+    }
+
+    /// Uploads `f32` slice contents into `dst`.
+    pub fn upload_f32(&self, dst: &FastBuf, data: &[f32]) -> Hc4jResult<()> {
+        self.upload_buf_bytes(dst, bytemuck::cast_slice(data))
+    }
+
+    /// Uploads `u32` slice contents into `dst`.
+    pub fn upload_u32(&self, dst: &FastBuf, data: &[u32]) -> Hc4jResult<()> {
+        self.upload_buf_bytes(dst, bytemuck::cast_slice(data))
+    }
+
+    /// Downloads `byte_len` bytes from `src` to a host `Vec<u8>`.
+    pub fn download_bytes(&self, src: &FastBuf, byte_len: usize) -> Hc4jResult<Vec<u8>> {
+        if (byte_len as u64) > src.size {
+            return Err(Hc4jError::InvalidParam("download_bytes exceeds source buffer"));
+        }
+        let mut out = vec![0u8; byte_len];
+        let mut off = 0usize;
+        while off < byte_len {
+            let chunk = (byte_len - off).min(STAGING_CHUNK_BYTES);
+            self.submit_copy_raw(
+                src.buffer,
+                off as u64,
+                self.staging_host.buffer,
+                0,
+                chunk as u64,
+            )?;
+            self.staging_host.read_host_bytes(&mut out[off..off + chunk])?;
+            off += chunk;
+        }
+        Ok(out)
+    }
+
+    /// Downloads `count` `f32` elements from `src`.
+    pub fn download_f32(&self, src: &FastBuf, count: usize) -> Hc4jResult<Vec<f32>> {
+        let bytes = self.download_bytes(src, count * 4)?;
+        let mut out = vec![0.0f32; count];
+        bytemuck::cast_slice_mut::<f32, u8>(&mut out).copy_from_slice(&bytes);
+        Ok(out)
+    }
+
+    /// Downloads `count` `u32` elements from `src`.
+    pub fn download_u32(&self, src: &FastBuf, count: usize) -> Hc4jResult<Vec<u32>> {
+        let bytes = self.download_bytes(src, count * 4)?;
+        let mut out = vec![0u32; count];
+        bytemuck::cast_slice_mut::<u32, u8>(&mut out).copy_from_slice(&bytes);
+        Ok(out)
+    }
+
+    fn submit_copy_raw(
+        &self,
+        src: vk::Buffer,
+        src_off: u64,
+        dst: vk::Buffer,
+        dst_off: u64,
+        size: u64,
+    ) -> Hc4jResult<()> {
+        if self.active_batch.is_some() {
+            return Err(Hc4jError::InvalidParam(
+                "cannot run synchronous copy while a compute batch is open",
+            ));
+        }
+        unsafe {
+            self.ctx
+                .device
+                .reset_command_buffer(self.ctx.cmd_buf, vk::CommandBufferResetFlags::empty())
+                .map_err(|e| Hc4jError::Device(format!("reset_command_buffer: {e:?}")))?;
+            let begin = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            self.ctx
+                .device
+                .begin_command_buffer(self.ctx.cmd_buf, &begin)
+                .map_err(|e| Hc4jError::Device(format!("begin_command_buffer: {e:?}")))?;
+            let region = vk::BufferCopy::default()
+                .src_offset(src_off)
+                .dst_offset(dst_off)
+                .size(size);
+            self.ctx
+                .device
+                .cmd_copy_buffer(self.ctx.cmd_buf, src, dst, &[region]);
+            self.ctx
+                .device
+                .end_command_buffer(self.ctx.cmd_buf)
+                .map_err(|e| Hc4jError::Device(format!("end_command_buffer: {e:?}")))?;
+
+            let cbs = [self.ctx.cmd_buf];
+            let submit = vk::SubmitInfo::default().command_buffers(&cbs);
+            self.ctx
+                .device
+                .queue_submit(self.ctx.queue, &[submit], self.ctx.fence)
+                .map_err(|e| Hc4jError::Device(format!("queue_submit: {e:?}")))?;
+            self.ctx
+                .device
+                .wait_for_fences(&[self.ctx.fence], true, u64::MAX)
+                .map_err(|e| Hc4jError::Device(format!("wait_for_fences: {e:?}")))?;
+            self.ctx
+                .device
+                .reset_fences(&[self.ctx.fence])
+                .map_err(|e| Hc4jError::Device(format!("reset_fences: {e:?}")))?;
+        }
+        Ok(())
+    }
+
+    /// Precompiles all LLM compute pipelines up front so token #0 incurs zero JIT delay.
+    pub fn precompile_llm_pipelines(&mut self) -> Hc4jResult<()> {
+        let base_flags = CompileFlags {
+            spirv_1_6: self.ctx.caps.spirv_1_6_supported,
+            ..Default::default()
+        };
+
+        // Always compile non-dp4a direct-u32 quant fallbacks + dequantizers + float GEMV/GEMM.
+        for q in [QuantType::Q4_0, QuantType::Q8_0, QuantType::Q4_K, QuantType::Q6_K] {
+            let fb_key = pipe_names::gemv_f32_fb(q);
+            if !self.pipelines.has_pipeline(fb_key) {
+                let spv = compile_wgsl_to_spv(
+                    fb_key,
+                    &wgsl_gemv_quant_f32_fallback(q),
+                    "main",
+                    base_flags,
+                )?;
+                self.pipelines.ensure_pipeline(fb_key, 4, "main", &spv)?;
+            }
+
+            let deq_key = pipe_names::dequant_f16(q);
+            if !self.pipelines.has_pipeline(deq_key) {
+                let spv = compile_wgsl_to_spv(deq_key, &wgsl_dequant_to_f16(q), "main", base_flags)?;
+                self.pipelines.ensure_pipeline(deq_key, 2, "main", &spv)?;
+            }
+        }
+
+        // Hardware dp4a (`OpSDot`) quant GEMV + Q8_1 activator quantizer when supported.
+        if self.ctx.caps.supports_dp4a {
+            let q8_spv = compile_wgsl_to_spv(
+                pipe_names::QUANTIZE_Q8_1,
+                wgsl_quantize_q8_1(),
+                "main",
+                base_flags,
+            )?;
+            self.pipelines
+                .ensure_pipeline(pipe_names::QUANTIZE_Q8_1, 2, "main", &q8_spv)?;
+
+            let dp4a_flags = CompileFlags {
+                spirv_1_6: self.ctx.caps.spirv_1_6_supported,
+                dp4a: true,
+                ..Default::default()
+            };
+            for q in [QuantType::Q4_0, QuantType::Q8_0, QuantType::Q4_K, QuantType::Q6_K] {
+                let key = pipe_names::gemv_dp4a(q);
+                let spv = compile_wgsl_to_spv(
+                    key,
+                    &wgsl_gemv_quant_dp4a(q, false),
+                    "main",
+                    dp4a_flags,
+                )?;
+                self.pipelines.ensure_pipeline(key, 4, "main", &spv)?;
+            }
+        }
+
+        // Float Decode GEMV (`F16` + `F32`)
+        let gemv_f16_spv = compile_wgsl_to_spv(
+            pipe_names::GEMV_F16,
+            wgsl_gemv_float(true),
+            "main",
+            base_flags,
+        )?;
+        self.pipelines
+            .ensure_pipeline(pipe_names::GEMV_F16, 4, "main", &gemv_f16_spv)?;
+        let gemv_f32_spv = compile_wgsl_to_spv(
+            pipe_names::GEMV_F32,
+            wgsl_gemv_float(false),
+            "main",
+            base_flags,
+        )?;
+        self.pipelines
+            .ensure_pipeline(pipe_names::GEMV_F32, 4, "main", &gemv_f32_spv)?;
+
+        // Prefill Tiled GEMM (`native f16` when supported, else portable packed F16) + F32
+        let f16_gemm_flags = CompileFlags {
+            spirv_1_6: self.ctx.caps.spirv_1_6_supported,
+            f16: self.ctx.caps.supports_f16,
+            ..Default::default()
+        };
+        let mm_f16_spv = compile_wgsl_to_spv(
+            pipe_names::MATMUL_F32_F16,
+            wgsl_matmul_f32_f16_tiled(self.ctx.caps.supports_f16),
+            "main",
+            f16_gemm_flags,
+        )?;
+        self.pipelines
+            .ensure_pipeline(pipe_names::MATMUL_F32_F16, 4, "main", &mm_f16_spv)?;
+        let mm_f32_spv = compile_wgsl_to_spv(
+            pipe_names::MATMUL_F32_F32,
+            wgsl_matmul_f32_f32_tiled(),
+            "main",
+            base_flags,
+        )?;
+        self.pipelines
+            .ensure_pipeline(pipe_names::MATMUL_F32_F32, 4, "main", &mm_f32_spv)?;
+
+        // Core LLM ops
+        let ops: &[(&str, usize, &str)] = &[
+            (pipe_names::EMBEDDING, 3, wgsl_embedding()),
+            (pipe_names::RMS_NORM, 3, wgsl_rms_norm()),
+            (pipe_names::RESIDUAL_RMS_NORM, 4, wgsl_residual_rms_norm()),
+            (pipe_names::ROPE, 1, wgsl_rope()),
+            (pipe_names::KV_APPEND_F16, 4, wgsl_kv_append(true)),
+            (pipe_names::KV_APPEND_F32, 4, wgsl_kv_append(false)),
+            (pipe_names::GATED_SPLIT, 2, wgsl_gated_act_mul_split()),
+            (pipe_names::GATED_SEP, 3, wgsl_gated_act_mul_sep()),
+            (pipe_names::SPLIT_QKV, 4, wgsl_split_qkv()),
+            (pipe_names::ADD_IN_PLACE, 2, wgsl_add_in_place()),
+            (pipe_names::SOFTCAP_TANH, 1, wgsl_softcap_tanh()),
+            (pipe_names::ARGMAX_STAGE1, 3, wgsl_argmax_stage1()),
+            (pipe_names::ARGMAX_STAGE2, 3, wgsl_argmax_stage2()),
+        ];
+        for &(name, arity, wgsl) in ops {
+            let spv = compile_wgsl_to_spv(name, wgsl, "main", base_flags)?;
+            self.pipelines.ensure_pipeline(name, arity, "main", &spv)?;
+        }
+
+        let attn_f16 = wgsl_attention_online_softmax(true);
+        let spv = compile_wgsl_to_spv(pipe_names::ATTN_F16, &attn_f16, "main", base_flags)?;
+        self.pipelines
+            .ensure_pipeline(pipe_names::ATTN_F16, 4, "main", &spv)?;
+
+        let attn_f32 = wgsl_attention_online_softmax(false);
+        let spv = compile_wgsl_to_spv(pipe_names::ATTN_F32, &attn_f32, "main", base_flags)?;
+        self.pipelines
+            .ensure_pipeline(pipe_names::ATTN_F32, 4, "main", &spv)?;
+
+        Ok(())
+    }
+
+    /// Opens the single reusable `VkCommandBuffer` for recording a full forward pass
+    /// (e.g., all 28-36 transformer layers + `lm_head` + `argmax` with zero intermediate submits).
+    pub fn begin_batch(&mut self, profile: bool) -> Hc4jResult<()> {
+        if self.active_batch.is_some() {
+            return Err(Hc4jError::InvalidParam("begin_batch called while batch already open"));
+        }
+        let want_profile = profile && self.ctx.query_pool.is_some();
+        unsafe {
+            self.ctx
+                .device
+                .reset_command_buffer(self.ctx.cmd_buf, vk::CommandBufferResetFlags::empty())
+                .map_err(|e| Hc4jError::Device(format!("reset_command_buffer: {e:?}")))?;
+            let begin = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            self.ctx
+                .device
+                .begin_command_buffer(self.ctx.cmd_buf, &begin)
+                .map_err(|e| Hc4jError::Device(format!("begin_command_buffer: {e:?}")))?;
+            if want_profile && let Some(qp) = self.ctx.query_pool {
+                self.ctx.device.cmd_reset_query_pool(self.ctx.cmd_buf, qp, 0, 64);
+            }
+        }
+        self.active_batch = Some(BatchState::new(want_profile));
+        Ok(())
+    }
+
+    /// Records a compute dispatch into the active `VkCommandBuffer` with push constants and
+    /// an optional compute-to-compute memory barrier before the dispatch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch(
+        &mut self,
+        pipeline_name: &str,
+        set: vk::DescriptorSet,
+        push_bytes: &[u8],
+        gx: u32,
+        gy: u32,
+        gz: u32,
+        stage: ProfileStage,
+        barrier_before: bool,
+    ) -> Hc4jResult<()> {
+        if gx == 0 || gy == 0 || gz == 0 {
+            return Ok(());
+        }
+        if push_bytes.len() > MAX_PUSH_BYTES as usize || !push_bytes.len().is_multiple_of(4) {
+            return Err(Hc4jError::InvalidParam(
+                "push_bytes must be <= 64 bytes and 4-byte aligned",
+            ));
+        }
+
+        let (pipeline, pipe_layout) = self.pipelines.get(pipeline_name)?;
+        let batch = self
+            .active_batch
+            .as_mut()
+            .ok_or(Hc4jError::InvalidParam("dispatch called without open batch"))?;
+
+        unsafe {
+            if barrier_before && batch.has_prior_compute {
+                let mb = vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
+                self.ctx.device.cmd_pipeline_barrier(
+                    self.ctx.cmd_buf,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[mb],
+                    &[],
+                    &[],
+                );
+            }
+
+            if batch.profile && let Some(qp) = self.ctx.query_pool {
+                match batch.active_stage {
+                    Some((prev_stage, start_q))
+                        if prev_stage != stage && batch.next_query + 2 <= 64 =>
+                    {
+                        let end_q = batch.next_query;
+                        batch.next_query += 1;
+                        self.ctx.device.cmd_write_timestamp(
+                            self.ctx.cmd_buf,
+                            vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                            qp,
+                            end_q,
+                        );
+                        batch.stage_ranges.push((prev_stage, start_q, end_q));
+                        let new_start = batch.next_query;
+                        batch.next_query += 1;
+                        self.ctx.device.cmd_write_timestamp(
+                            self.ctx.cmd_buf,
+                            vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                            qp,
+                            new_start,
+                        );
+                        batch.active_stage = Some((stage, new_start));
+                    }
+                    None if batch.next_query < 63 => {
+                        let q = batch.next_query;
+                        batch.next_query += 1;
+                        self.ctx.device.cmd_write_timestamp(
+                            self.ctx.cmd_buf,
+                            vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                            qp,
+                            q,
+                        );
+                        batch.active_stage = Some((stage, q));
+                    }
+                    _ => {}
+                }
+            }
+
+            self.ctx
+                .device
+                .cmd_bind_pipeline(self.ctx.cmd_buf, vk::PipelineBindPoint::COMPUTE, pipeline);
+            self.ctx.device.cmd_bind_descriptor_sets(
+                self.ctx.cmd_buf,
+                vk::PipelineBindPoint::COMPUTE,
+                pipe_layout,
+                0,
+                &[set],
+                &[],
+            );
+            if !push_bytes.is_empty() {
+                self.ctx.device.cmd_push_constants(
+                    self.ctx.cmd_buf,
+                    pipe_layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    push_bytes,
+                );
+            }
+            self.ctx.device.cmd_dispatch(self.ctx.cmd_buf, gx, gy, gz);
+        }
+
+        batch.has_prior_compute = true;
+        Ok(())
+    }
+
+    /// Records a region copy inside the open batch (e.g., copying only the last prompt row
+    /// `[H]` into decode `buf_x` at the end of prefill without an extra queue submit).
+    pub fn cmd_copy_in_batch(&mut self, src: &FastBuf, dst: &FastBuf, size: u64) -> Hc4jResult<()> {
+        self.cmd_copy_region_in_batch(src, 0, dst, 0, size)
+    }
+
+    /// Records a byte-offset buffer copy inside the open batch.
+    pub fn cmd_copy_region_in_batch(
+        &mut self,
+        src: &FastBuf,
+        src_offset: u64,
+        dst: &FastBuf,
+        dst_offset: u64,
+        size: u64,
+    ) -> Hc4jResult<()> {
+        if size == 0 {
+            return Ok(());
+        }
+        if src_offset.saturating_add(size) > src.size || dst_offset.saturating_add(size) > dst.size {
+            return Err(Hc4jError::InvalidParam("cmd_copy_region_in_batch exceeds buffer bounds"));
+        }
+        let batch = self
+            .active_batch
+            .as_mut()
+            .ok_or(Hc4jError::InvalidParam("cmd_copy_region_in_batch without open batch"))?;
+        unsafe {
+            if batch.has_prior_compute {
+                let mb = vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ);
+                self.ctx.device.cmd_pipeline_barrier(
+                    self.ctx.cmd_buf,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[mb],
+                    &[],
+                    &[],
+                );
+            }
+            let region = vk::BufferCopy::default()
+                .src_offset(src_offset)
+                .dst_offset(dst_offset)
+                .size(size);
+            self.ctx
+                .device
+                .cmd_copy_buffer(self.ctx.cmd_buf, src.buffer, dst.buffer, &[region]);
+            let mb2 = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
+            self.ctx.device.cmd_pipeline_barrier(
+                self.ctx.cmd_buf,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &[mb2],
+                &[],
+                &[],
+            );
+        }
+        batch.has_prior_compute = false;
+        Ok(())
+    }
+
+    fn finish_and_submit(&mut self, trailing_readback: Option<(&FastBuf, u64)>) -> Hc4jResult<FastOpProfiler> {
+        let mut batch = self
+            .active_batch
+            .take()
+            .ok_or(Hc4jError::InvalidParam("submit_batch without open batch"))?;
+
+        unsafe {
+            if batch.profile
+                && let (Some(qp), Some((stage, start_q))) = (self.ctx.query_pool, batch.active_stage.take())
+                && batch.next_query < 64
+            {
+                let end_q = batch.next_query;
+                batch.next_query += 1;
+                self.ctx.device.cmd_write_timestamp(
+                    self.ctx.cmd_buf,
+                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                    qp,
+                    end_q,
+                );
+                batch.stage_ranges.push((stage, start_q, end_q));
+            }
+
+            if let Some((src, bytes)) = trailing_readback {
+                if bytes > src.size || bytes > self.argmax_host.size {
+                    return Err(Hc4jError::InvalidParam("trailing readback exceeds buffer"));
+                }
+                let mb_pre = vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ);
+                self.ctx.device.cmd_pipeline_barrier(
+                    self.ctx.cmd_buf,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[mb_pre],
+                    &[],
+                    &[],
+                );
+                let region = vk::BufferCopy::default().size(bytes);
+                self.ctx.device.cmd_copy_buffer(
+                    self.ctx.cmd_buf,
+                    src.buffer,
+                    self.argmax_host.buffer,
+                    &[region],
+                );
+                let mb_post = vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::HOST_READ);
+                self.ctx.device.cmd_pipeline_barrier(
+                    self.ctx.cmd_buf,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::HOST,
+                    vk::DependencyFlags::empty(),
+                    &[mb_post],
+                    &[],
+                    &[],
+                );
+            }
+
+            self.ctx
+                .device
+                .end_command_buffer(self.ctx.cmd_buf)
+                .map_err(|e| Hc4jError::Device(format!("end_command_buffer: {e:?}")))?;
+
+            let cbs = [self.ctx.cmd_buf];
+            let submit = vk::SubmitInfo::default().command_buffers(&cbs);
+            self.ctx
+                .device
+                .queue_submit(self.ctx.queue, &[submit], self.ctx.fence)
+                .map_err(|e| Hc4jError::Device(format!("queue_submit: {e:?}")))?;
+            self.ctx
+                .device
+                .wait_for_fences(&[self.ctx.fence], true, u64::MAX)
+                .map_err(|e| Hc4jError::Device(format!("wait_for_fences: {e:?}")))?;
+            self.ctx
+                .device
+                .reset_fences(&[self.ctx.fence])
+                .map_err(|e| Hc4jError::Device(format!("reset_fences: {e:?}")))?;
+        }
+
+        let mut profiler = FastOpProfiler::default();
+        if batch.profile && batch.next_query > 1 && let Some(qp) = self.ctx.query_pool {
+            let count = batch.next_query as usize;
+            let mut stamps = vec![0u64; count];
+            let res = unsafe {
+                self.ctx.device.get_query_pool_results(
+                    qp,
+                    0,
+                    &mut stamps,
+                    vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+                )
+            };
+            if res.is_ok() {
+                let ns_per_tick = f64::from(self.ctx.caps.timestamp_period_ns);
+                for (stage, sq, eq) in batch.stage_ranges {
+                    let t0 = stamps[sq as usize];
+                    let t1 = stamps[eq as usize];
+                    let dt_ms = (t1.saturating_sub(t0) as f64) * ns_per_tick / 1_000_000.0;
+                    profiler.add_sample(stage, dt_ms);
+                }
+                profiler.calls = 1;
+            }
+        }
+
+        Ok(profiler)
+    }
+
+    /// Closes the command buffer, copies 4 bytes from `src_u32` into the persistently mapped
+    /// host argmax buffer, submits once, waits once, and returns the winning `u32` + GPU timings.
+    pub fn submit_batch_read_u32(&mut self, src_u32: &FastBuf) -> Hc4jResult<(u32, FastOpProfiler)> {
+        let profiler = self.finish_and_submit(Some((src_u32, 4)))?;
+        let mut raw = [0u8; 4];
+        self.argmax_host.read_host_bytes(&mut raw)?;
+        Ok((u32::from_le_bytes(raw), profiler))
+    }
+
+    /// Closes the command buffer, submits once, waits once, and returns GPU timings.
+    pub fn submit_batch_sync(&mut self) -> Hc4jResult<FastOpProfiler> {
+        self.finish_and_submit(None)
+    }
+}
+
+/// Encodes `[u32]` / `[f32]` push constants into a compact 4-byte aligned stack array.
+#[inline]
+pub fn push_words(words: &[u32]) -> Vec<u8> {
+    bytemuck::cast_slice(words).to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernels::quant::types::{QuantType, dequantize_row_cpu, f32_to_f16_bits, quantize_row_cpu};
+
+    fn cpu_f16_to_f32(bits: u16) -> f32 {
+        let sign = ((bits & 0x8000) as u32) << 16;
+        let exp = ((bits >> 10) & 0x1F) as u32;
+        let mant = (bits & 0x03FF) as u32;
+        if exp == 0 {
+            if mant == 0 {
+                f32::from_bits(sign)
+            } else {
+                let val = (mant as f32) * f32::from_bits(0x3380_0000);
+                if sign != 0 { -val } else { val }
+            }
+        } else if exp == 31 {
+            f32::from_bits(sign | 0x7F80_0000 | (mant << 13))
+        } else {
+            f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
+        }
+    }
+
+    #[test]
+    fn vulkan_fast_probe_device_and_vram_lifecycle() {
+        if !is_available() {
+            return;
+        }
+        let caps = probe_caps().expect("probe_caps");
+        eprintln!("vulkan_fast probe: {}", caps.summary_line());
+
+        let dev = VulkanFastDevice::new().expect("VulkanFastDevice::new");
+        let baseline = dev.vram_allocated_bytes();
+        {
+            let buf = dev.alloc_device(1024 * 1024).expect("alloc 1 MiB");
+            assert!(dev.vram_allocated_bytes() >= baseline + 1024 * 1024);
+            let data: Vec<f32> = (0..1024).map(|i| i as f32 * 0.5).collect();
+            dev.upload_f32(&buf, &data).expect("upload");
+            let back = dev.download_f32(&buf, 1024).expect("download");
+            assert_eq!(back, data);
+        }
+        assert_eq!(dev.vram_allocated_bytes(), baseline);
+    }
+
+    #[test]
+    fn vulkan_fast_argmax_151936_parity() {
+        if !is_available() {
+            return;
+        }
+        let mut dev = VulkanFastDevice::new().expect("VulkanFastDevice::new");
+        let n = 151_936usize;
+        let num_groups = n.div_ceil(256).min(256);
+        let mut logits = vec![-5.0f32; n];
+        for (i, v) in logits.iter_mut().enumerate() {
+            *v = ((i % 997) as f32) * 0.01 - 2.0;
+        }
+        let winner = 148_777usize;
+        logits[winner] = 19.875;
+
+        let b_logits = dev.alloc_device((n * 4) as u64).unwrap();
+        let b_pvals = dev.alloc_device((num_groups * 4) as u64).unwrap();
+        let b_pidxs = dev.alloc_device((num_groups * 4) as u64).unwrap();
+        let b_out = dev.alloc_device(16).unwrap();
+        dev.upload_f32(&b_logits, &logits).unwrap();
+
+        let s1 = dev.alloc_descriptor_set(&[&b_logits, &b_pvals, &b_pidxs]).unwrap();
+        let s2 = dev.alloc_descriptor_set(&[&b_pvals, &b_pidxs, &b_out]).unwrap();
+
+        dev.begin_batch(true).unwrap();
+        dev.dispatch(
+            pipe_names::ARGMAX_STAGE1,
+            s1,
+            &push_words(&[n as u32, num_groups as u32]),
+            num_groups as u32,
+            1,
+            1,
+            ProfileStage::LmHeadArgmax,
+            false,
+        )
+        .unwrap();
+        dev.dispatch(
+            pipe_names::ARGMAX_STAGE2,
+            s2,
+            &push_words(&[num_groups as u32]),
+            1,
+            1,
+            1,
+            ProfileStage::LmHeadArgmax,
+            true,
+        )
+        .unwrap();
+        let (got, profiler) = dev.submit_batch_read_u32(&b_out).unwrap();
+        assert_eq!(got, winner as u32);
+        eprintln!("argmax 151936 profiler: {}", profiler.format_summary(1));
+    }
+
+    #[test]
+    fn vulkan_fast_quant_gemv_and_prefill_gemm_parity() {
+        if !is_available() {
+            return;
+        }
+        let mut dev = VulkanFastDevice::new().expect("VulkanFastDevice::new");
+        let n = 64usize;
+        let k = 512usize; // Divisible by 256 (2 K-blocks)
+        let a: Vec<f32> = (0..k).map(|i| (((i * 17) % 101) as f32 - 50.0) * 0.03).collect();
+        let bias: Vec<f32> = (0..n).map(|i| (i as f32) * 0.125 - 2.0).collect();
+
+        let b_a = dev.alloc_device((k * 4) as u64).unwrap();
+        let b_q8_1 = dev.alloc_device(((k / 32) * 9 * 4) as u64).unwrap();
+        let b_bias = dev.alloc_device((n * 4) as u64).unwrap();
+        let b_out = dev.alloc_device((n * 4) as u64).unwrap();
+        dev.upload_f32(&b_a, &a).unwrap();
+        dev.upload_f32(&b_bias, &bias).unwrap();
+
+        for q in [QuantType::Q4_0, QuantType::Q8_0, QuantType::Q4_K, QuantType::Q6_K] {
+            let mut w_raw = Vec::new();
+            let mut ref_out = vec![0.0f32; n];
+            for row in 0..n {
+                let wf: Vec<f32> = (0..k)
+                    .map(|c| {
+                        let v = ((row * 31 + c * 13) % 89) as f32 - 44.0;
+                        v * 0.025
+                    })
+                    .collect();
+                let mut qb = quantize_row_cpu(q, &wf).unwrap();
+                let mut dq = vec![0.0f32; k];
+                dequantize_row_cpu(q, &qb, &mut dq).unwrap();
+                ref_out[row] = dq.iter().zip(&a).map(|(x, y)| x * y).sum::<f32>() + bias[row];
+                w_raw.append(&mut qb);
+            }
+            let padded_len = (w_raw.len() + 3) & !3;
+            w_raw.resize(padded_len, 0);
+            let b_w = dev.alloc_device(w_raw.len() as u64).unwrap();
+            dev.upload_buf_bytes(&b_w, &w_raw).unwrap();
+
+            // 1. Test non-dp4a fallback GEMV with bias
+            let set_fb = dev.alloc_descriptor_set(&[&b_a, &b_w, &b_bias, &b_out]).unwrap();
+            dev.begin_batch(false).unwrap();
+            dev.dispatch(
+                pipe_names::gemv_f32_fb(q),
+                set_fb,
+                &push_words(&[n as u32, k as u32, 1]),
+                n.div_ceil(4) as u32,
+                1,
+                1,
+                ProfileStage::Mlp,
+                false,
+            )
+            .unwrap();
+            dev.submit_batch_sync().unwrap();
+            let got_fb = dev.download_f32(&b_out, n).unwrap();
+            for i in 0..n {
+                let err = (got_fb[i] - ref_out[i]).abs();
+                assert!(err < 1e-2, "{q:?} fb row {i}: got {} vs ref {}", got_fb[i], ref_out[i]);
+            }
+
+            // 2. Test hardware dp4a GEMV when supported
+            if dev.caps().supports_dp4a {
+                let set_q8 = dev.alloc_descriptor_set(&[&b_a, &b_q8_1]).unwrap();
+                let set_dp4a = dev.alloc_descriptor_set(&[&b_q8_1, &b_w, &b_bias, &b_out]).unwrap();
+                dev.begin_batch(false).unwrap();
+                dev.dispatch(
+                    pipe_names::QUANTIZE_Q8_1,
+                    set_q8,
+                    &push_words(&[k as u32, 1]),
+                    (k / 32) as u32,
+                    1,
+                    1,
+                    ProfileStage::Mlp,
+                    false,
+                )
+                .unwrap();
+                dev.dispatch(
+                    pipe_names::gemv_dp4a(q),
+                    set_dp4a,
+                    &push_words(&[n as u32, k as u32, 1]),
+                    n.div_ceil(4) as u32,
+                    1,
+                    1,
+                    ProfileStage::Mlp,
+                    true,
+                )
+                .unwrap();
+                dev.submit_batch_sync().unwrap();
+                let got_dp4a = dev.download_f32(&b_out, n).unwrap();
+                for i in 0..n {
+                    let tol = (ref_out[i].abs() * 0.03).max(0.15);
+                    let err = (got_dp4a[i] - ref_out[i]).abs();
+                    assert!(
+                        err < tol,
+                        "{q:?} dp4a row {i}: got {} vs ref {} (err {err}, tol {tol})",
+                        got_dp4a[i],
+                        ref_out[i]
+                    );
+                }
+            }
+
+            // 3. Test dequant_to_f16 + matmul_f32_f16_tiled (M=4)
+            let m = 4usize;
+            let mut a_mat = vec![0.0f32; m * k];
+            for r in 0..m {
+                for c in 0..k {
+                    a_mat[r * k + c] = if r == 0 {
+                        a[c]
+                    } else {
+                        ((r * 7 + c * 3) % 31) as f32 * 0.05 - 0.7
+                    };
+                }
+            }
+            let b_am = dev.alloc_device((m * k * 4) as u64).unwrap();
+            let b_wf16 = dev.alloc_device((n * (k / 2) * 4) as u64).unwrap();
+            let b_cm = dev.alloc_device((m * n * 4) as u64).unwrap();
+            dev.upload_f32(&b_am, &a_mat).unwrap();
+            let set_deq = dev.alloc_descriptor_set(&[&b_w, &b_wf16]).unwrap();
+            let set_mm = dev.alloc_descriptor_set(&[&b_am, &b_wf16, &b_bias, &b_cm]).unwrap();
+            dev.begin_batch(false).unwrap();
+            let total_pairs = (n * k) / 2;
+            dev.dispatch(
+                pipe_names::dequant_f16(q),
+                set_deq,
+                &push_words(&[n as u32, k as u32]),
+                total_pairs.div_ceil(256) as u32,
+                1,
+                1,
+                ProfileStage::Mlp,
+                false,
+            )
+            .unwrap();
+            dev.dispatch(
+                pipe_names::MATMUL_F32_F16,
+                set_mm,
+                &push_words(&[m as u32, k as u32, n as u32, 1]),
+                n.div_ceil(64) as u32,
+                m.div_ceil(64) as u32,
+                1,
+                ProfileStage::Mlp,
+                true,
+            )
+            .unwrap();
+            dev.submit_batch_sync().unwrap();
+            let got_mm = dev.download_f32(&b_cm, m * n).unwrap();
+            for col in 0..n {
+                let err = (got_mm[col] - ref_out[col]).abs();
+                assert!(
+                    err < 0.05,
+                    "{q:?} prefill mm row 0 col {col}: got {} vs ref {}",
+                    got_mm[col],
+                    ref_out[col]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn vulkan_fast_attention_norm_rope_parity() {
+        if !is_available() {
+            return;
+        }
+        let mut dev = VulkanFastDevice::new().expect("VulkanFastDevice::new");
+
+        // Test RMSNorm + Residual
+        let d = 64usize;
+        let x: Vec<f32> = (0..d).map(|i| (i as f32) * 0.03 - 0.8).collect();
+        let res: Vec<f32> = (0..d).map(|i| (i as f32) * 0.01 + 0.2).collect();
+        let w: Vec<f32> = (0..d).map(|i| 1.0 + (i as f32) * 0.005).collect();
+        let eps = 1e-5f32;
+        let sum_vec: Vec<f32> = x.iter().zip(&res).map(|(a, b)| a + b).collect();
+        let rms = (sum_vec.iter().map(|v| v * v).sum::<f32>() / d as f32 + eps).sqrt();
+        let ref_norm: Vec<f32> = sum_vec.iter().zip(&w).map(|(v, wi)| v / rms * wi).collect();
+
+        let b_x = dev.alloc_device((d * 4) as u64).unwrap();
+        let b_r = dev.alloc_device((d * 4) as u64).unwrap();
+        let b_w = dev.alloc_device((d * 4) as u64).unwrap();
+        let b_o = dev.alloc_device((d * 4) as u64).unwrap();
+        dev.upload_f32(&b_x, &x).unwrap();
+        dev.upload_f32(&b_r, &res).unwrap();
+        dev.upload_f32(&b_w, &w).unwrap();
+        let set_norm = dev.alloc_descriptor_set(&[&b_x, &b_r, &b_w, &b_o]).unwrap();
+        dev.begin_batch(false).unwrap();
+        dev.dispatch(
+            pipe_names::RESIDUAL_RMS_NORM,
+            set_norm,
+            &push_words(&[1, d as u32, eps.to_bits(), 0.0f32.to_bits()]),
+            1,
+            1,
+            1,
+            ProfileStage::Norm,
+            false,
+        )
+        .unwrap();
+        dev.submit_batch_sync().unwrap();
+        let got_norm = dev.download_f32(&b_o, d).unwrap();
+        for i in 0..d {
+            assert!((got_norm[i] - ref_norm[i]).abs() < 1e-5);
+        }
+
+        // Test single-pass F16 KV GQA Attention parity (H_q=4, H_kv=2, D_h=64, seq=3)
+        let h_q = 4usize;
+        let h_kv = 2usize;
+        let head_dim = 64usize;
+        let max_seq = 8usize;
+        let seq = 3usize;
+        let q: Vec<f32> = (0..h_q * head_dim).map(|i| ((i % 29) as f32 - 14.0) * 0.05).collect();
+        let k_in: Vec<f32> = (0..seq * h_kv * head_dim)
+            .map(|i| ((i * 3 % 31) as f32 - 15.0) * 0.04)
+            .collect();
+        let v_in: Vec<f32> = (0..seq * h_kv * head_dim)
+            .map(|i| ((i * 5 % 23) as f32 - 11.0) * 0.06)
+            .collect();
+
+        // CPU reference at last token (m=1, kv_end=3) with F16-rounded K/V
+        let mut cpu_ref = vec![0.0f32; h_q * head_dim];
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+        for qh in 0..h_q {
+            let kvh = qh / (h_q / h_kv);
+            let mut scores = vec![0.0f32; seq];
+            for t in 0..seq {
+                let mut dot = 0.0f32;
+                for d_i in 0..head_dim {
+                    let kf = cpu_f16_to_f32(f32_to_f16_bits(
+                        k_in[(t * h_kv + kvh) * head_dim + d_i],
+                    ));
+                    dot += q[qh * head_dim + d_i] * kf;
+                }
+                scores[t] = dot * scale;
+            }
+            let max_s = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let exps: Vec<f32> = scores.iter().map(|s| (s - max_s).exp()).collect();
+            let sum_e: f32 = exps.iter().sum();
+            for d_i in 0..head_dim {
+                let mut acc = 0.0f32;
+                for t in 0..seq {
+                    let vf = cpu_f16_to_f32(f32_to_f16_bits(
+                        v_in[(t * h_kv + kvh) * head_dim + d_i],
+                    ));
+                    acc += (exps[t] / sum_e) * vf;
+                }
+                cpu_ref[qh * head_dim + d_i] = acc;
+            }
+        }
+
+        let b_q = dev.alloc_device((h_q * head_dim * 4) as u64).unwrap();
+        let b_kin = dev.alloc_device((seq * h_kv * head_dim * 4) as u64).unwrap();
+        let b_vin = dev.alloc_device((seq * h_kv * head_dim * 4) as u64).unwrap();
+        let kv_u32_elems = h_kv * max_seq * (head_dim / 2);
+        let b_kc = dev.alloc_device((kv_u32_elems * 4) as u64).unwrap();
+        let b_vc = dev.alloc_device((kv_u32_elems * 4) as u64).unwrap();
+        let b_aout = dev.alloc_device((h_q * head_dim * 4) as u64).unwrap();
+        dev.upload_f32(&b_q, &q).unwrap();
+        dev.upload_f32(&b_kin, &k_in).unwrap();
+        dev.upload_f32(&b_vin, &v_in).unwrap();
+
+        let s_kv = dev.alloc_descriptor_set(&[&b_kin, &b_vin, &b_kc, &b_vc]).unwrap();
+        let s_attn = dev.alloc_descriptor_set(&[&b_q, &b_kc, &b_vc, &b_aout]).unwrap();
+        dev.begin_batch(false).unwrap();
+        let pairs = seq * h_kv * (head_dim / 2);
+        dev.dispatch(
+            pipe_names::KV_APPEND_F16,
+            s_kv,
+            &push_words(&[seq as u32, h_kv as u32, head_dim as u32, max_seq as u32, 0]),
+            pairs.div_ceil(256) as u32,
+            1,
+            1,
+            ProfileStage::RopeKv,
+            false,
+        )
+        .unwrap();
+        dev.dispatch(
+            pipe_names::ATTN_F16,
+            s_attn,
+            &push_words(&[
+                1,
+                h_q as u32,
+                h_kv as u32,
+                head_dim as u32,
+                max_seq as u32,
+                (seq - 1) as u32,
+                0,
+                scale.to_bits(),
+                0.0f32.to_bits(),
+            ]),
+            h_q as u32,
+            1,
+            1,
+            ProfileStage::Attention,
+            true,
+        )
+        .unwrap();
+        dev.submit_batch_sync().unwrap();
+        let got_attn = dev.download_f32(&b_aout, h_q * head_dim).unwrap();
+        for i in 0..h_q * head_dim {
+            assert!(
+                (got_attn[i] - cpu_ref[i]).abs() < 1e-4,
+                "attn idx {i}: {} vs {}",
+                got_attn[i],
+                cpu_ref[i]
+            );
+        }
+    }
+}

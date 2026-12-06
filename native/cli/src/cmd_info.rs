@@ -80,5 +80,14 @@ pub fn run_info() -> Result<(), String> {
         mem.host_used / (1024 * 1024),
         mem.tensors_device
     );
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    {
+        match hc4rs::vulkan_fast::probe_caps() {
+            Ok(vc) => println!("Vulkan Fast   : {}", vc.summary_line()),
+            Err(e) => println!("Vulkan Fast   : unavailable ({e})"),
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    println!("Vulkan Fast   : unavailable (platform uses wgpu)");
     Ok(())
 }

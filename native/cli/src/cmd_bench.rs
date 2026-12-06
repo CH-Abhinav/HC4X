@@ -7,11 +7,19 @@ use hc4rs::{
     Collective, DType, Engine, HostCpuProfile, Linalg, Optimizer, QuantType, QuantizedTensor, SplitKvSpec, Tensor,
     TRANSPORT_HOST_SHARED_DMA, TRANSPORT_PEER_TO_PEER, WorkloadSpec,
 };
-use hc4x_llm::{GenerationConfig, Model, SamplerConfig, escape_json_str};
+use hc4x_llm::{GenerationConfig, LlmBackend, SamplerConfig, UnifiedLlmRunner, escape_json_str};
 
 use crate::args::BenchArgs;
 use crate::cmd_info::{FEATURE_SHADER_F16, FEATURE_SUBGROUPS, backend_name, device_type_name, os_arch_label, probe_engine_snapshot};
 use crate::hf;
+
+#[derive(Clone, Debug)]
+pub struct VulkanFastGemvEntry {
+    pub label: String,
+    pub ms: f64,
+    pub gbps: f64,
+    pub dp4a: bool,
+}
 
 #[derive(Clone, Debug)]
 pub struct BenchReport {
@@ -34,6 +42,10 @@ pub struct BenchReport {
     pub q4_k_gemv_ms: f64,
     pub q4_k_gemv_gbps: f64,
     pub q4_k_speedup: f64,
+    pub q6_k_gemv_ms: f64,
+    pub q6_k_gemv_gbps: f64,
+    pub q6_k_speedup: f64,
+    pub vulkan_fast_gemv: Vec<VulkanFastGemvEntry>,
     pub collective_ranks: u32,
     pub collective_transport: Option<String>,
     pub collective_link_gbps: Option<f64>,
@@ -86,6 +98,20 @@ impl BenchReport {
             None => "null".to_owned(),
         };
 
+        let vfast_json: Vec<String> = self
+            .vulkan_fast_gemv
+            .iter()
+            .map(|v| {
+                format!(
+                    "{{\"kind\":{},\"ms\":{:.3},\"gbps\":{:.2},\"dp4a\":{}}}",
+                    escape_json_str(&v.label),
+                    v.ms,
+                    v.gbps,
+                    v.dp4a
+                )
+            })
+            .collect();
+
         format!(
             "{{\
              \"adapter\":{},\"device_type\":{},\"backend\":{},\"os_arch\":{},\
@@ -94,6 +120,8 @@ impl BenchReport {
              \"gemv_f16\":{{\"dim\":{},\"ms\":{:.3},\"gbps\":{:.2}}},\
              \"gemv_q8_0\":{{\"dim\":{},\"ms\":{:.3},\"gbps\":{:.2},\"speedup_vs_f16\":{:.2}}},\
              \"gemv_q4_k\":{{\"dim\":{},\"ms\":{:.3},\"gbps\":{:.2},\"speedup_vs_f16\":{:.2}}},\
+             \"gemv_q6_k\":{{\"dim\":{},\"ms\":{:.3},\"gbps\":{:.2},\"speedup_vs_f16\":{:.2}}},\
+             \"vulkan_fast_gemv\":[{}],\
              \"collective\":{{\"ranks\":{},\"transport\":{},\"link_gbps\":{},\"latency_us\":{},\"allreduce_mib\":{},\"allreduce_busbw_gbps\":{},\"hetero_regime\":{}}},\
              \"model\":{{\"name\":{},\"prefill_tok_s\":{},\"decode_tok_s\":{},\"vram_mib\":{}}},\
              \"markdown_row\":{}\
@@ -119,6 +147,11 @@ impl BenchReport {
             self.q4_k_gemv_ms,
             self.q4_k_gemv_gbps,
             self.q4_k_speedup,
+            self.gemv_dim,
+            self.q6_k_gemv_ms,
+            self.q6_k_gemv_gbps,
+            self.q6_k_speedup,
+            vfast_json.join(","),
             self.collective_ranks,
             opt_str(&self.collective_transport),
             opt_f64(self.collective_link_gbps),
@@ -278,7 +311,22 @@ pub fn run_bench(args: &BenchArgs) -> Result<BenchReport, String> {
     let q4_k_gemv_gbps = (q4k_bytes_len as f64) / ((q4_k_gemv_ms * 1e-3) * 1e9);
     let q4_k_speedup = if q4_k_gemv_ms > 0.0 { f16_gemv_ms / q4_k_gemv_ms } else { 0.0 };
     drop(w_q4k);
+
+    let q6k_bytes_len = QuantType::Q6_K
+        .byte_size_for_elements((gemv_dim * gemv_dim) as u64)
+        .map_err(|e| format!("Q6_K size err: {e:?}"))? as usize;
+    let q6k_raw = vec![0u8; q6k_bytes_len];
+    let w_q6k = QuantizedTensor::from_bytes(&q6k_raw, QuantType::Q6_K, &[gemv_dim, gemv_dim])
+        .map_err(|e| format!("Q6_K upload failed: {e:?}"))?;
+    let q6_k_gemv_ms = bench_batched_gemv(&engine, gemv_iters, GEMV_BATCH, || {
+        Linalg::matmul_quantized(&x_vec, &w_q6k).map_err(|e| format!("Q6_K GEMV failed: {e:?}"))
+    })?;
+    let q6_k_gemv_gbps = (q6k_bytes_len as f64) / ((q6_k_gemv_ms * 1e-3) * 1e9);
+    let q6_k_speedup = if q6_k_gemv_ms > 0.0 { f16_gemv_ms / q6_k_gemv_ms } else { 0.0 };
+    drop(w_q6k);
     drop(x_vec);
+
+    let vulkan_fast_gemv = bench_vulkan_fast_gemv_suite(gemv_dim, gemv_iters, GEMV_BATCH);
 
     // 3. Multi-GPU Collective Probe + AllReduce BusBW
     let req_ranks = args.ranks.unwrap_or(2).max(1);
@@ -376,15 +424,12 @@ pub fn run_bench(args: &BenchArgs) -> Result<BenchReport, String> {
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| raw_model.clone()),
         );
-        let model = Model::load(&resolved)
-            .map_err(|e| format!("failed to load benchmark model {}: {e:?}", resolved.display()))?;
-        let bos = model.config.bos_token_id.or(model.tokenizer.bos_token_id).unwrap_or(1);
-        let (mut runner, _, _) = model
-            .into_runner(256)
-            .map_err(|e| format!("failed to init LlmRunner: {e:?}"))?;
-
-        let _ = runner.forward_token(bos, 0);
-        runner.reset_kv_cache();
+        let backend = LlmBackend::from_env();
+        let (mut runner, tokenizer, _, _, _) =
+            UnifiedLlmRunner::load_with_dtype(&resolved, DType::F16, 256, DType::F16, backend, None)
+                .map_err(|e| format!("failed to load benchmark model {}: {e:?}", resolved.display()))?;
+        let bos = runner.config().bos_token_id.or(tokenizer.bos_token_id).unwrap_or(1);
+        let _ = runner.warmup(bos);
 
         let prompt = vec![bos; 16];
         let cfg = GenerationConfig {
@@ -394,8 +439,8 @@ pub fn run_bench(args: &BenchArgs) -> Result<BenchReport, String> {
             enable_auto_morph: true,
             ..GenerationConfig::default()
         };
-        let gen_stats = runner
-            .generate(&prompt, &cfg, |_| true)
+        let (_, gen_stats) = runner
+            .generate_stream(&tokenizer, &prompt, &cfg, &[], |_| true)
             .map_err(|e| format!("model benchmark failed: {e:?}"))?;
         model_prefill_tok_s = Some(gen_stats.prefill_tok_per_sec);
         model_decode_tok_s = Some(gen_stats.decode_tok_per_sec);
@@ -422,6 +467,10 @@ pub fn run_bench(args: &BenchArgs) -> Result<BenchReport, String> {
         q4_k_gemv_ms,
         q4_k_gemv_gbps,
         q4_k_speedup,
+        q6_k_gemv_ms,
+        q6_k_gemv_gbps,
+        q6_k_speedup,
+        vulkan_fast_gemv,
         collective_ranks,
         collective_transport,
         collective_link_gbps,
@@ -434,6 +483,189 @@ pub fn run_bench(args: &BenchArgs) -> Result<BenchReport, String> {
         model_decode_tok_s,
         model_vram_mib,
     })
+}
+
+fn bench_vulkan_fast_gemv_suite(dim: usize, iters: usize, batch: usize) -> Vec<VulkanFastGemvEntry> {
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        let _ = (dim, iters, batch);
+        Vec::new()
+    }
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    {
+        use hc4rs::vulkan_fast::{ProfileStage, VulkanFastDevice, pipe_names, push_words};
+
+        if !hc4rs::vulkan_fast::is_available() {
+            return Vec::new();
+        }
+        let Ok(mut dev) = VulkanFastDevice::new() else {
+            return Vec::new();
+        };
+        let use_dp4a = dev.caps().supports_dp4a;
+        let Ok(buf_a) = dev.alloc_device((dim * 4) as u64) else {
+            return Vec::new();
+        };
+        let Ok(buf_q8) = dev.alloc_device(((dim / 32) * 9 * 4) as u64) else {
+            return Vec::new();
+        };
+        let Ok(buf_out) = dev.alloc_device((dim * 4) as u64) else {
+            return Vec::new();
+        };
+        let Ok(set_q8) = dev.alloc_descriptor_set(&[&buf_a, &buf_q8]) else {
+            return Vec::new();
+        };
+        let _ = dev.upload_f32(&buf_a, &vec![0.1f32; dim]);
+
+        let mut out = Vec::new();
+
+        // F16 GEMV on vulkan_fast
+        let f16_bytes = dim * dim * 2;
+        if let Ok(buf_w) = dev.alloc_device(f16_bytes as u64)
+            && let Ok(set_w) = dev.alloc_linear_descriptor_set(&buf_a, &buf_w, None, &buf_out, false)
+        {
+            if dev.begin_batch(false).is_ok() {
+                let _ = dev.dispatch(
+                    pipe_names::GEMV_F16,
+                    set_w,
+                    &push_words(&[dim as u32, dim as u32, 0]),
+                    (dim as u32).div_ceil(4),
+                    1,
+                    1,
+                    ProfileStage::Mlp,
+                    false,
+                );
+                let _ = dev.submit_batch_sync();
+            }
+            let mut times = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                let t0 = Instant::now();
+                if dev.begin_batch(false).is_ok() {
+                    for b_i in 0..batch {
+                        let _ = dev.dispatch(
+                            pipe_names::GEMV_F16,
+                            set_w,
+                            &push_words(&[dim as u32, dim as u32, 0]),
+                            (dim as u32).div_ceil(4),
+                            1,
+                            1,
+                            ProfileStage::Mlp,
+                            b_i > 0,
+                        );
+                    }
+                    if dev.submit_batch_sync().is_ok() {
+                        times.push((t0.elapsed().as_secs_f64() * 1000.0) / batch as f64);
+                    }
+                }
+            }
+            if !times.is_empty() {
+                let ms = median_ms(&mut times);
+                let gbps = (f16_bytes as f64) / ((ms * 1e-3) * 1e9);
+                out.push(VulkanFastGemvEntry {
+                    label: "F16".to_owned(),
+                    ms,
+                    gbps,
+                    dp4a: false,
+                });
+            }
+        }
+
+        // Quantized GEMV on vulkan_fast (`dp4a` Q8_1+OpSDot when supported, else direct-u32)
+        for (q, label) in [
+            (QuantType::Q8_0, "Q8_0"),
+            (QuantType::Q4_K, "Q4_K"),
+            (QuantType::Q6_K, "Q6_K"),
+            (QuantType::Q4_0, "Q4_0"),
+        ] {
+            let Ok(bytes_len) = q.byte_size_for_elements((dim * dim) as u64) else {
+                continue;
+            };
+            let alloc_len = (((bytes_len as usize) + 3) & !3) + 4;
+            let Ok(buf_w) = dev.alloc_device(alloc_len as u64) else {
+                continue;
+            };
+            let a_src = if use_dp4a { &buf_q8 } else { &buf_a };
+            let Ok(set_w) = dev.alloc_linear_descriptor_set(a_src, &buf_w, None, &buf_out, false) else {
+                continue;
+            };
+            let pipe = if use_dp4a {
+                pipe_names::gemv_dp4a(q)
+            } else {
+                pipe_names::gemv_f32_fb(q)
+            };
+
+            // Warmup
+            if dev.begin_batch(false).is_ok() {
+                if use_dp4a {
+                    let _ = dev.dispatch(
+                        pipe_names::QUANTIZE_Q8_1,
+                        set_q8,
+                        &push_words(&[dim as u32, 1]),
+                        (dim / 32) as u32,
+                        1,
+                        1,
+                        ProfileStage::Mlp,
+                        false,
+                    );
+                }
+                let _ = dev.dispatch(
+                    pipe,
+                    set_w,
+                    &push_words(&[dim as u32, dim as u32, 0]),
+                    (dim as u32).div_ceil(4),
+                    1,
+                    1,
+                    ProfileStage::Mlp,
+                    use_dp4a,
+                );
+                let _ = dev.submit_batch_sync();
+            }
+
+            let mut times = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                let t0 = Instant::now();
+                if dev.begin_batch(false).is_ok() {
+                    if use_dp4a {
+                        let _ = dev.dispatch(
+                            pipe_names::QUANTIZE_Q8_1,
+                            set_q8,
+                            &push_words(&[dim as u32, 1]),
+                            (dim / 32) as u32,
+                            1,
+                            1,
+                            ProfileStage::Mlp,
+                            false,
+                        );
+                    }
+                    for b_i in 0..batch {
+                        let _ = dev.dispatch(
+                            pipe,
+                            set_w,
+                            &push_words(&[dim as u32, dim as u32, 0]),
+                            (dim as u32).div_ceil(4),
+                            1,
+                            1,
+                            ProfileStage::Mlp,
+                            use_dp4a || b_i > 0,
+                        );
+                    }
+                    if dev.submit_batch_sync().is_ok() {
+                        times.push((t0.elapsed().as_secs_f64() * 1000.0) / batch as f64);
+                    }
+                }
+            }
+            if !times.is_empty() {
+                let ms = median_ms(&mut times);
+                let gbps = (bytes_len as f64) / ((ms * 1e-3) * 1e9);
+                out.push(VulkanFastGemvEntry {
+                    label: label.to_owned(),
+                    ms,
+                    gbps,
+                    dp4a: use_dp4a,
+                });
+            }
+        }
+        out
+    }
 }
 
 pub fn execute_bench(args: &BenchArgs) -> Result<(), String> {
@@ -468,6 +700,20 @@ pub fn execute_bench(args: &BenchArgs) -> Result<(), String> {
         "Q4_K GEMV (1x{0}x{0})     : {1:.2} ms | {2:.2} GB/s ({3:.2}x vs F16)",
         report.gemv_dim, report.q4_k_gemv_ms, report.q4_k_gemv_gbps, report.q4_k_speedup
     );
+    println!(
+        "Q6_K GEMV (1x{0}x{0})     : {1:.2} ms | {2:.2} GB/s ({3:.2}x vs F16)",
+        report.gemv_dim, report.q6_k_gemv_ms, report.q6_k_gemv_gbps, report.q6_k_speedup
+    );
+    for vf in &report.vulkan_fast_gemv {
+        println!(
+            "Vulkan-Fast {label:<4} (1x{dim}x{dim}): {ms:.3} ms | {gbps:.2} GB/s (dp4a={dp4a})",
+            label = vf.label,
+            dim = report.gemv_dim,
+            ms = vf.ms,
+            gbps = vf.gbps,
+            dp4a = vf.dp4a,
+        );
+    }
     if report.collective_ranks > 0 {
         println!(
             "Collective ({} ranks)    : transport={} | link={:.2} GB/s ({:.0} us) | {} MiB AllReduce BusBW={:.2} GB/s",

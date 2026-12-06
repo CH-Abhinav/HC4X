@@ -6,6 +6,7 @@ rust-version.workspace = true
 description = "Thin panic-guarded C-ABI shared library (hc4j.dll / libhc4j.so / libhc4j.dylib) over hc4rs for Java Panama FFM, Python, and C/C++."
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 publish = false
 
 [lib]

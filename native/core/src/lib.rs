@@ -10,6 +10,17 @@ pub mod engine;
 pub mod io;
 pub mod kernels;
 pub mod memory;
+#[cfg(all(feature = "vulkan-p2p", any(target_os = "windows", target_os = "linux")))]
+pub mod vulkan_fast;
+#[cfg(not(all(feature = "vulkan-p2p", any(target_os = "windows", target_os = "linux"))))]
+pub mod vulkan_fast {
+    //! Stub module on platforms without `vulkan-p2p` (e.g. macOS Metal).
+
+    /// Returns `true` if the bare-metal `ash` Vulkan direct-compute backend is available.
+    pub fn is_available() -> bool {
+        false
+    }
+}
 
 use std::sync::Arc;
 

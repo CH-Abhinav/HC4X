@@ -9,6 +9,8 @@ pub mod runner;
 pub mod safetensors;
 pub mod sampler;
 pub mod tokenizer;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+pub mod vulkan_runner;
 pub mod weights;
 
 use std::fs;
@@ -25,7 +27,203 @@ pub use runner::{GenerationConfig, GenerationStats, LlmRunner};
 pub use safetensors::{SafetensorsDType, SafetensorsReader, SafetensorsTensorInfo, SafetensorsWriter};
 pub use sampler::{Sampler, SamplerConfig};
 pub use tokenizer::{StreamDecoder, Tokenizer};
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+pub use vulkan_runner::VulkanFastRunner;
 pub use weights::{LayerWeights, ModelWeights, WeightMatrix};
+
+/// Runtime execution backend selector for single-GPU / distributed LLM inference.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LlmBackend {
+    /// Automatically uses bare-metal `vulkan-fast` (`ash`) on supported single-GPU Vulkan hosts,
+    /// falling back to `wgpu` for `--distributed` multi-GPU collectives, macOS Metal, or DX12-only.
+    #[default]
+    Auto,
+    /// Forces bare-metal `ash` Vulkan direct-compute (`vulkan-fast`).
+    VulkanFast,
+    /// Forces the portable `wgpu` compute backend.
+    Wgpu,
+}
+
+impl LlmBackend {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "vulkan-fast" | "vulkan_fast" | "ash" | "fast" => Ok(Self::VulkanFast),
+            "wgpu" => Ok(Self::Wgpu),
+            other => Err(format!(
+                "unsupported --backend '{other}' (expected auto, vulkan-fast, or wgpu)"
+            )),
+        }
+    }
+
+    pub fn from_env() -> Self {
+        std::env::var("HC4X_BACKEND")
+            .ok()
+            .and_then(|v| Self::parse(&v).ok())
+            .unwrap_or(Self::Auto)
+    }
+}
+
+/// Unified inference runner wrapping either bare-metal [`VulkanFastRunner`] or portable [`LlmRunner`].
+pub enum UnifiedLlmRunner {
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    VulkanFast(Box<VulkanFastRunner>),
+    Wgpu(Box<LlmRunner>),
+}
+
+impl UnifiedLlmRunner {
+    /// Loads a model cleanly onto the selected backend without initializing `wgpu` when
+    /// `vulkan-fast` is selected. Returns `(runner, tokenizer, chat_template, adapter_name, backend_name)`.
+    pub fn load_with_dtype(
+        path: impl AsRef<Path>,
+        target_dtype: DType,
+        max_seq_len: usize,
+        kv_dtype: DType,
+        requested: LlmBackend,
+        distributed_ranks: Option<u32>,
+    ) -> Hc4jResult<(Self, Tokenizer, ChatTemplate, String, String)> {
+        let path_ref = path.as_ref();
+        if distributed_ranks.is_some() && requested == LlmBackend::VulkanFast {
+            return Err(Hc4jError::InvalidParam(
+                "--distributed currently requires --backend wgpu (or auto)",
+            ));
+        }
+
+        let try_vulkan_fast = distributed_ranks.is_none()
+            && matches!(requested, LlmBackend::Auto | LlmBackend::VulkanFast)
+            && hc4rs::vulkan_fast::is_available();
+
+        if requested == LlmBackend::VulkanFast && !hc4rs::vulkan_fast::is_available() {
+            return Err(Hc4jError::Device(
+                "bare-metal vulkan-fast backend is unavailable on this host".to_owned(),
+            ));
+        }
+
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        if try_vulkan_fast {
+            match VulkanFastRunner::load_with_dtype(path_ref, target_dtype, max_seq_len, kv_dtype) {
+                Ok((runner, tokenizer, template)) => {
+                    let adapter = runner.device_name().to_owned();
+                    let backend = runner.backend_label();
+                    return Ok((
+                        Self::VulkanFast(Box::new(runner)),
+                        tokenizer,
+                        template,
+                        adapter,
+                        backend,
+                    ));
+                }
+                Err(e) if requested == LlmBackend::VulkanFast => return Err(e),
+                Err(_) => {
+                    // `Auto` gracefully falls back to `wgpu` if a model uses an unsupported layout.
+                }
+            }
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        let _ = try_vulkan_fast;
+
+        let model = Model::load_with_dtype(path_ref, target_dtype)?;
+        let eff_kv = if !model.config.head_dim.is_multiple_of(2) && kv_dtype == DType::F16 {
+            DType::F32
+        } else {
+            kv_dtype
+        };
+        let (runner, tokenizer, template) = model.into_runner_with_kv_dtype(max_seq_len, eff_kv)?;
+        let info = runner.engine().adapter_info()?;
+        let stats = runner.engine().stats()?;
+        let backend_str = match stats.backend {
+            1 => "Vulkan",
+            2 => "Metal",
+            3 => "Dx12",
+            4 => "OpenGL",
+            5 => "WebGPU",
+            _ => "wgpu",
+        }
+        .to_owned();
+        Ok((
+            Self::Wgpu(Box::new(runner)),
+            tokenizer,
+            template,
+            info.name,
+            backend_str,
+        ))
+    }
+
+    pub fn config(&self) -> &ModelConfig {
+        match self {
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            Self::VulkanFast(r) => r.config(),
+            Self::Wgpu(r) => r.config(),
+        }
+    }
+
+    pub fn max_seq_len(&self) -> usize {
+        match self {
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            Self::VulkanFast(r) => r.max_seq_len(),
+            Self::Wgpu(r) => r.max_seq_len(),
+        }
+    }
+
+    pub fn live_vram_bytes(&self) -> u64 {
+        match self {
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            Self::VulkanFast(r) => r.live_vram_bytes(),
+            Self::Wgpu(r) => r.engine().memory_stats().map(|m| m.vram_used).unwrap_or(0),
+        }
+    }
+
+    pub fn reset_kv_cache(&mut self) {
+        match self {
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            Self::VulkanFast(r) => r.reset_kv_cache(),
+            Self::Wgpu(r) => r.reset_kv_cache(),
+        }
+    }
+
+    pub fn warmup(&mut self, bos_token: u32) -> Hc4jResult<()> {
+        let warm_len = 16.min(self.max_seq_len()).max(1);
+        match self {
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            Self::VulkanFast(r) => {
+                if warm_len > 1 {
+                    let _ = r.prefill_last(&vec![bos_token; warm_len], 0, true, false)?;
+                    r.reset_kv_cache();
+                }
+                let _ = r.decode_step(bos_token, 0, true, false)?;
+                r.reset_kv_cache();
+                Ok(())
+            }
+            Self::Wgpu(r) => {
+                if warm_len > 1 {
+                    let _ = r.forward_prefill_last(&vec![bos_token; warm_len], 0);
+                    r.reset_kv_cache();
+                }
+                let _ = r.forward_token(bos_token, 0);
+                r.reset_kv_cache();
+                r.engine().synchronize()
+            }
+        }
+    }
+
+    pub fn generate_stream<F>(
+        &mut self,
+        tokenizer: &Tokenizer,
+        prompt_tokens: &[u32],
+        cfg: &GenerationConfig,
+        stop_sequences: &[String],
+        on_text: F,
+    ) -> Hc4jResult<(String, GenerationStats)>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        match self {
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            Self::VulkanFast(r) => r.generate_stream(tokenizer, prompt_tokens, cfg, stop_sequences, on_text),
+            Self::Wgpu(r) => r.generate_stream(tokenizer, prompt_tokens, cfg, stop_sequences, on_text),
+        }
+    }
+}
 
 /// Loaded LLM bundle containing config, tokenizer, chat template, and VRAM weights.
 pub struct Model {

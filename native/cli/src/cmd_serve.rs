@@ -9,19 +9,18 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use hc4rs::{DType, Engine, HostCpuProfile};
+use hc4rs::HostCpuProfile;
 use hc4x_llm::{
-    ChatMessage, ChatRole, ChatTemplate, GenerationConfig, JsonValue, LlmRunner, Model, SamplerConfig, Tokenizer,
-    escape_json_str,
+    ChatMessage, ChatRole, ChatTemplate, GenerationConfig, JsonValue, LlmBackend, SamplerConfig,
+    Tokenizer, UnifiedLlmRunner, escape_json_str,
 };
 
 use crate::args::ServeArgs;
-use crate::cmd_info::{backend_name, probe_engine_snapshot};
 use crate::cmd_run::{build_prompt_tokens, resolve_distributed_ranks, select_chat_template};
 use crate::hf;
 
 pub struct ServerEngineState {
-    pub runner: LlmRunner,
+    pub runner: UnifiedLlmRunner,
     pub tokenizer: Tokenizer,
     pub template: ChatTemplate,
 }
@@ -41,33 +40,33 @@ impl ServerState {
         resolved_path: &Path,
         args: &ServeArgs,
     ) -> Result<Self, String> {
-        let model = Model::load_with_dtype(resolved_path, args.dtype)
+        let distributed_ranks = resolve_distributed_ranks(args.distributed);
+        let backend = args.backend.unwrap_or_else(LlmBackend::from_env);
+        let (runner, tokenizer, detected_template, adapter_name, backend_label) =
+            UnifiedLlmRunner::load_with_dtype(
+                resolved_path,
+                args.dtype,
+                args.max_seq_len,
+                args.kv_dtype,
+                backend,
+                distributed_ranks,
+            )
             .map_err(|e| format!("failed to load model {}: {e:?}", resolved_path.display()))?;
-        let arch = model.config.arch;
-        let stop_ids = model.config.eos_token_ids.clone();
-        let eff_kv = if !model.config.head_dim.is_multiple_of(2) && args.kv_dtype == DType::F16 {
-            DType::F32
-        } else {
-            args.kv_dtype
-        };
-        let (runner, tokenizer, detected_template) = model
-            .into_runner_with_kv_dtype(args.max_seq_len, eff_kv)
-            .map_err(|e| format!("failed to initialize LlmRunner: {e:?}"))?;
 
+        let arch = runner.config().arch;
+        let stop_ids = runner.config().eos_token_ids.clone();
         let template = select_chat_template(arch, detected_template, args.chat_template);
-        let (adapter, stats, _) = probe_engine_snapshot()?;
         let default_name = args.model_name.clone().unwrap_or_else(|| {
             resolved_path
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "hc4x-model".to_owned())
         });
-        let distributed_ranks = resolve_distributed_ranks(args.distributed);
 
         Ok(Self {
             model_name: default_name,
-            adapter_name: adapter.name,
-            backend_name: backend_name(stats.backend as u32).to_owned(),
+            adapter_name,
+            backend_name: backend_label,
             distributed_ranks,
             default_stop_ids: stop_ids,
             engine: Mutex::new(ServerEngineState {
@@ -233,9 +232,10 @@ pub fn handle_http_rw<R: BufRead, W: Write>(
     }
 
     if method == "GET" && raw_path == "/health" {
-        let vram_mib = Engine::init()
-            .and_then(|e| e.memory_stats())
-            .map(|m| m.vram_used / (1024 * 1024))
+        let vram_mib = state
+            .engine
+            .try_lock()
+            .map(|g| g.runner.live_vram_bytes() / (1024 * 1024))
             .unwrap_or(0);
         let payload = format!(
             "{{\"status\":\"ok\",\"model\":{},\"adapter\":{},\"backend\":{},\"vram_mib\":{}}}",
@@ -380,6 +380,7 @@ fn handle_chat_completions<W: Write>(
         enable_auto_morph: true,
         distributed_ranks: state.distributed_ranks,
         host_cpu: HostCpuProfile::disabled(),
+        profile: false,
     };
 
     let Ok(mut guard) = state.engine.lock() else {

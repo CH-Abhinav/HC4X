@@ -246,6 +246,7 @@ fn serve_openai_http_stream_and_nonstream_e2e() {
         kv_dtype: hc4rs::DType::F16,
         chat_template: ChatTemplateArg::ChatMl,
         distributed: None,
+        backend: None,
     };
     let state = Arc::new(ServerState::from_model_path(&path, &serve_args).unwrap());
     let stop = Arc::new(AtomicBool::new(false));

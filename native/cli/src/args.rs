@@ -1,6 +1,7 @@
 //! Zero-dependency CLI argument parser for `hc4x`.
 
 use hc4rs::DType;
+use hc4x_llm::LlmBackend;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ChatTemplateArg {
@@ -46,6 +47,8 @@ pub struct RunArgs {
     pub cpu_ram_bw: f64,
     pub warmup: bool,
     pub no_stats: bool,
+    pub profile: bool,
+    pub backend: Option<LlmBackend>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -59,6 +62,7 @@ pub struct ServeArgs {
     pub kv_dtype: DType,
     pub chat_template: ChatTemplateArg,
     pub distributed: Option<u32>,
+    pub backend: Option<LlmBackend>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -96,6 +100,8 @@ COMMANDS:
 OPTIONS:
   -h, --help        Print help information
   -V, --version     Print version information
+  --backend <kind>  Execution backend for run/serve: auto (default), vulkan-fast, wgpu
+  --profile         Print per-stage GPU timestamp breakdown (vulkan-fast)
 
 EXAMPLES:
   hc4x info
@@ -187,6 +193,8 @@ fn parse_run(args: &[&str]) -> Result<RunArgs, String> {
         cpu_ram_bw: 50.0,
         warmup: false,
         no_stats: false,
+        profile: false,
+        backend: None,
     };
 
     let mut i = 0usize;
@@ -247,6 +255,11 @@ fn parse_run(args: &[&str]) -> Result<RunArgs, String> {
             }
             "--warmup" => out.warmup = true,
             "--no-stats" => out.no_stats = true,
+            "--profile" => out.profile = true,
+            "--backend" => {
+                let v = take_value(args, &mut i, a)?;
+                out.backend = Some(LlmBackend::parse(v)?);
+            }
             _ if a.starts_with('-') => return Err(format!("unknown flag for `run`: {a}")),
             _ => {
                 if model.is_some() {
@@ -274,6 +287,7 @@ fn parse_serve(args: &[&str]) -> Result<ServeArgs, String> {
         kv_dtype: DType::F16,
         chat_template: ChatTemplateArg::Auto,
         distributed: None,
+        backend: None,
     };
 
     let mut i = 0usize;
@@ -303,6 +317,10 @@ fn parse_serve(args: &[&str]) -> Result<ServeArgs, String> {
                 out.chat_template = ChatTemplateArg::parse(v)?;
             }
             "--distributed" => out.distributed = Some(parse_distributed_opt(args, &mut i)),
+            "--backend" => {
+                let v = take_value(args, &mut i, a)?;
+                out.backend = Some(LlmBackend::parse(v)?);
+            }
             _ if a.starts_with('-') => return Err(format!("unknown flag for `serve`: {a}")),
             _ => {
                 if model.is_some() {
