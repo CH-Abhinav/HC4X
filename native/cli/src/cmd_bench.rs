@@ -53,6 +53,9 @@ pub struct BenchReport {
     pub allreduce_mib: usize,
     pub allreduce_busbw_gbps: Option<f64>,
     pub hetero_plan_regime: Option<String>,
+    pub coopmat_dim: Option<usize>,
+    pub coopmat_ms: Option<f64>,
+    pub coopmat_tflops: Option<f64>,
     pub model_label: Option<String>,
     pub model_prefill_tok_s: Option<f64>,
     pub model_decode_tok_s: Option<f64>,
@@ -123,6 +126,7 @@ impl BenchReport {
              \"gemv_q6_k\":{{\"dim\":{},\"ms\":{:.3},\"gbps\":{:.2},\"speedup_vs_f16\":{:.2}}},\
              \"vulkan_fast_gemv\":[{}],\
              \"collective\":{{\"ranks\":{},\"transport\":{},\"link_gbps\":{},\"latency_us\":{},\"allreduce_mib\":{},\"allreduce_busbw_gbps\":{},\"hetero_regime\":{}}},\
+             \"coopmat_gemm\":{{\"dim\":{},\"ms\":{},\"tflops\":{}}},\
              \"model\":{{\"name\":{},\"prefill_tok_s\":{},\"decode_tok_s\":{},\"vram_mib\":{}}},\
              \"markdown_row\":{}\
              }}",
@@ -159,6 +163,11 @@ impl BenchReport {
             self.allreduce_mib,
             opt_f64(self.allreduce_busbw_gbps),
             opt_str(&self.hetero_plan_regime),
+            self.coopmat_dim
+                .map(|d| d.to_string())
+                .unwrap_or_else(|| "null".to_owned()),
+            opt_f64(self.coopmat_ms),
+            opt_f64(self.coopmat_tflops),
             opt_str(&self.model_label),
             opt_f64(self.model_prefill_tok_s),
             opt_f64(self.model_decode_tok_s),
@@ -327,6 +336,12 @@ pub fn run_bench(args: &BenchArgs) -> Result<BenchReport, String> {
     drop(x_vec);
 
     let vulkan_fast_gemv = bench_vulkan_fast_gemv_suite(gemv_dim, gemv_iters, GEMV_BATCH);
+    let coopmat_dim_req = if args.quick { 1024 } else { 2048 };
+    let coopmat_res = bench_vulkan_fast_coopmat_gemm(coopmat_dim_req, gemm_iters);
+    let (coopmat_dim, coopmat_ms, coopmat_tflops) = match coopmat_res {
+        Some((ms, tf)) => (Some(coopmat_dim_req), Some(ms), Some(tf)),
+        None => (None, None, None),
+    };
 
     // 3. Multi-GPU Collective Probe + AllReduce BusBW
     let req_ranks = args.ranks.unwrap_or(2).max(1);
@@ -478,6 +493,9 @@ pub fn run_bench(args: &BenchArgs) -> Result<BenchReport, String> {
         allreduce_mib,
         allreduce_busbw_gbps,
         hetero_plan_regime,
+        coopmat_dim,
+        coopmat_ms,
+        coopmat_tflops,
         model_label,
         model_prefill_tok_s,
         model_decode_tok_s,
@@ -493,7 +511,9 @@ fn bench_vulkan_fast_gemv_suite(dim: usize, iters: usize, batch: usize) -> Vec<V
     }
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
-        use hc4rs::vulkan_fast::{ProfileStage, VulkanFastDevice, pipe_names, push_words};
+        use hc4rs::vulkan_fast::{
+            ProfileStage, VulkanFastDevice, gemv_dp4a_rows_per_wg, pipe_names, push_words,
+        };
 
         if !hc4rs::vulkan_fast::is_available() {
             return Vec::new();
@@ -593,6 +613,7 @@ fn bench_vulkan_fast_gemv_suite(dim: usize, iters: usize, batch: usize) -> Vec<V
                 pipe_names::gemv_f32_fb(q)
             };
 
+            let gemv_rows = if use_dp4a { gemv_dp4a_rows_per_wg() } else { 4 };
             // Warmup
             if dev.begin_batch(false).is_ok() {
                 if use_dp4a {
@@ -611,7 +632,7 @@ fn bench_vulkan_fast_gemv_suite(dim: usize, iters: usize, batch: usize) -> Vec<V
                     pipe,
                     set_w,
                     &push_words(&[dim as u32, dim as u32, 0]),
-                    (dim as u32).div_ceil(4),
+                    (dim as u32).div_ceil(gemv_rows),
                     1,
                     1,
                     ProfileStage::Mlp,
@@ -641,7 +662,7 @@ fn bench_vulkan_fast_gemv_suite(dim: usize, iters: usize, batch: usize) -> Vec<V
                             pipe,
                             set_w,
                             &push_words(&[dim as u32, dim as u32, 0]),
-                            (dim as u32).div_ceil(4),
+                            (dim as u32).div_ceil(gemv_rows),
                             1,
                             1,
                             ProfileStage::Mlp,
@@ -665,6 +686,75 @@ fn bench_vulkan_fast_gemv_suite(dim: usize, iters: usize, batch: usize) -> Vec<V
             }
         }
         out
+    }
+}
+
+fn bench_vulkan_fast_coopmat_gemm(dim: usize, iters: usize) -> Option<(f64, f64)> {
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        let _ = (dim, iters);
+        None
+    }
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    {
+        use hc4rs::vulkan_fast::{ProfileStage, VulkanFastDevice, pipe_names, push_words};
+
+        if !hc4rs::vulkan_fast::is_available() {
+            return None;
+        }
+        let mut dev = VulkanFastDevice::new().ok()?;
+        if !dev.has_coopmat_gemm() {
+            return None;
+        }
+        let ab_bytes = (dim * dim * 2) as u64;
+        let out_bytes = (dim * dim * 4) as u64;
+        let buf_a = dev.alloc_device(ab_bytes).ok()?;
+        let buf_b = dev.alloc_device(ab_bytes).ok()?;
+        let buf_out = dev.alloc_device(out_bytes).ok()?;
+        let set = dev
+            .alloc_linear_descriptor_set(&buf_a, &buf_b, None, &buf_out, false)
+            .ok()?;
+        let pc = push_words(&[dim as u32, dim as u32, dim as u32, 0]);
+        let g = (dim as u32).div_ceil(64);
+
+        if dev.begin_batch(false).is_ok() {
+            let _ = dev.dispatch(
+                pipe_names::COOPMAT_GEMM_F16,
+                set,
+                &pc,
+                g,
+                g,
+                1,
+                ProfileStage::Mlp,
+                false,
+            );
+            let _ = dev.submit_batch_sync();
+        }
+        let mut times = Vec::with_capacity(iters.max(1));
+        for _ in 0..iters.max(1) {
+            let t0 = Instant::now();
+            if dev.begin_batch(false).is_ok() {
+                let _ = dev.dispatch(
+                    pipe_names::COOPMAT_GEMM_F16,
+                    set,
+                    &pc,
+                    g,
+                    g,
+                    1,
+                    ProfileStage::Mlp,
+                    false,
+                );
+                if dev.submit_batch_sync().is_ok() {
+                    times.push(t0.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+        }
+        if times.is_empty() {
+            return None;
+        }
+        let ms = median_ms(&mut times);
+        let tflops = (2.0 * (dim as f64).powi(3)) / ((ms * 1e-3) * 1e12);
+        Some((ms, tflops))
     }
 }
 
@@ -713,6 +803,11 @@ pub fn execute_bench(args: &BenchArgs) -> Result<(), String> {
             gbps = vf.gbps,
             dp4a = vf.dp4a,
         );
+    }
+    if let (Some(cd), Some(cms), Some(ctf)) =
+        (report.coopmat_dim, report.coopmat_ms, report.coopmat_tflops)
+    {
+        println!("Vulkan-Fast CoopMat F16 ({0}x{0}x{0}): {1:.2} ms | {2:.2} TFLOP/s", cd, cms, ctf);
     }
     if report.collective_ranks > 0 {
         println!(

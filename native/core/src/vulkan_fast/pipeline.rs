@@ -26,7 +26,8 @@ pub enum ProfileStage {
     Attention,
     OProj,
     Mlp,
-    LmHeadArgmax,
+    LmHead,
+    Argmax,
     Other,
 }
 
@@ -39,16 +40,19 @@ impl ProfileStage {
             Self::Attention => "attention",
             Self::OProj => "o_proj",
             Self::Mlp => "mlp",
-            Self::LmHeadArgmax => "lm_head_argmax",
+            Self::LmHead => "lm_head",
+            Self::Argmax => "argmax",
             Self::Other => "other",
         }
     }
 }
 
-/// Accumulated GPU execution times measured via Vulkan `TIMESTAMP` queries.
+/// Accumulated GPU execution times measured via Vulkan `TIMESTAMP` queries plus
+/// host command-buffer encoding latency (`cpu_encode_ms`).
 #[derive(Clone, Debug, Default)]
 pub struct FastOpProfiler {
     pub total_gpu_ms: f64,
+    pub cpu_encode_ms: f64,
     pub calls: u64,
     pub norm_ms: f64,
     pub qkv_proj_ms: f64,
@@ -56,13 +60,17 @@ pub struct FastOpProfiler {
     pub attention_ms: f64,
     pub o_proj_ms: f64,
     pub mlp_ms: f64,
-    pub lm_head_argmax_ms: f64,
+    pub lm_head_ms: f64,
+    pub argmax_ms: f64,
     pub other_ms: f64,
+    pub recorded_intervals: u64,
+    pub dropped_intervals: u64,
 }
 
 impl FastOpProfiler {
     pub fn add_sample(&mut self, stage: ProfileStage, ms: f64) {
         self.total_gpu_ms += ms;
+        self.recorded_intervals += 1;
         match stage {
             ProfileStage::Norm => self.norm_ms += ms,
             ProfileStage::QkvProj => self.qkv_proj_ms += ms,
@@ -70,13 +78,15 @@ impl FastOpProfiler {
             ProfileStage::Attention => self.attention_ms += ms,
             ProfileStage::OProj => self.o_proj_ms += ms,
             ProfileStage::Mlp => self.mlp_ms += ms,
-            ProfileStage::LmHeadArgmax => self.lm_head_argmax_ms += ms,
+            ProfileStage::LmHead => self.lm_head_ms += ms,
+            ProfileStage::Argmax => self.argmax_ms += ms,
             ProfileStage::Other => self.other_ms += ms,
         }
     }
 
     pub fn merge(&mut self, other: &Self) {
         self.total_gpu_ms += other.total_gpu_ms;
+        self.cpu_encode_ms += other.cpu_encode_ms;
         self.calls += other.calls;
         self.norm_ms += other.norm_ms;
         self.qkv_proj_ms += other.qkv_proj_ms;
@@ -84,25 +94,36 @@ impl FastOpProfiler {
         self.attention_ms += other.attention_ms;
         self.o_proj_ms += other.o_proj_ms;
         self.mlp_ms += other.mlp_ms;
-        self.lm_head_argmax_ms += other.lm_head_argmax_ms;
+        self.lm_head_ms += other.lm_head_ms;
+        self.argmax_ms += other.argmax_ms;
         self.other_ms += other.other_ms;
+        self.recorded_intervals += other.recorded_intervals;
+        self.dropped_intervals += other.dropped_intervals;
     }
 
     /// Formats a compact per-token stage breakdown when `--profile` is enabled.
     pub fn format_summary(&self, tokens: usize) -> String {
         let denom = tokens.max(1) as f64;
+        let trunc = if self.dropped_intervals > 0 {
+            format!(" dropped={}", self.dropped_intervals)
+        } else {
+            String::new()
+        };
         format!(
-            "GPU timestamps ({} tok): total={:.2}ms/tok [norm={:.2} qkv={:.2} rope_kv={:.2} attn={:.2} o_proj={:.2} mlp={:.2} lm_argmax={:.2} other={:.2}]",
+            "GPU timestamps ({} tok): total={:.2}ms/tok cpu_enc={:.2}ms/tok [norm={:.2} qkv={:.2} rope_kv={:.2} attn={:.2} o_proj={:.2} mlp={:.2} lm_head={:.2} argmax={:.2} other={:.2}{}]",
             tokens,
             self.total_gpu_ms / denom,
+            self.cpu_encode_ms / denom,
             self.norm_ms / denom,
             self.qkv_proj_ms / denom,
             self.rope_kv_ms / denom,
             self.attention_ms / denom,
             self.o_proj_ms / denom,
             self.mlp_ms / denom,
-            self.lm_head_argmax_ms / denom,
+            self.lm_head_ms / denom,
+            self.argmax_ms / denom,
             self.other_ms / denom,
+            trunc,
         )
     }
 }
@@ -364,13 +385,16 @@ impl VulkanFastPipelines {
     }
 }
 
-/// Active single-`VkCommandBuffer` batch state tracking barriers and optional timestamp queries.
+/// Active single-`VkCommandBuffer` batch state tracking barriers, CPU encode time,
+/// and optional timestamp queries.
 pub(crate) struct BatchState {
     pub profile: bool,
     pub has_prior_compute: bool,
     pub active_stage: Option<(ProfileStage, u32)>,
     pub stage_ranges: Vec<(ProfileStage, u32, u32)>,
     pub next_query: u32,
+    pub dropped_intervals: u64,
+    pub encode_start: std::time::Instant,
 }
 
 impl BatchState {
@@ -381,6 +405,8 @@ impl BatchState {
             active_stage: None,
             stage_ranges: Vec::new(),
             next_query: 0,
+            dropped_intervals: 0,
+            encode_start: std::time::Instant::now(),
         }
     }
 }

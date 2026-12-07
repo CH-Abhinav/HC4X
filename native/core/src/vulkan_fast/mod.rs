@@ -1,6 +1,7 @@
 //! Bare-metal `ash` Vulkan 1.3 / 1.2 direct-compute backend for ultra-low-overhead
 //! LLM inference and quantized GEMV/GEMM.
 
+pub mod coopmat;
 pub mod device;
 pub mod memory;
 pub mod pipeline;
@@ -14,14 +15,18 @@ use ash::vk;
 use crate::kernels::quant::types::QuantType;
 use crate::{Hc4jError, Hc4jResult};
 
-pub use device::{VulkanFastCaps, VulkanFastContext, create_context, probe_caps};
+pub use device::{
+    FAST_QUERY_POOL_SIZE, VulkanFastCaps, VulkanFastContext, create_context, probe_caps,
+};
 pub use memory::{FastBuf, copy_buffer_region_sync, copy_buffer_sync};
 pub use pipeline::{FastOpProfiler, MAX_PUSH_BYTES, ProfileStage, VulkanFastPipelines};
+pub use shaders::{dequant_dispatch_x, gemv_dp4a_rows_per_wg};
 
 /// Opaque Vulkan descriptor set handle re-exported so downstream crates (`hc4x-llm`)
 /// do not need a direct dependency on `ash`.
 pub type FastDescriptorSet = vk::DescriptorSet;
 
+use coopmat::build_coopmat_gemm_f16_spv;
 use pipeline::BatchState;
 use shaders::{
     CompileFlags, compile_wgsl_to_spv, wgsl_dequant_to_f16, wgsl_gemv_float,
@@ -30,8 +35,9 @@ use shaders::{
 };
 use shaders_ops::{
     wgsl_add_in_place, wgsl_argmax_stage1, wgsl_argmax_stage2, wgsl_attention_online_softmax,
-    wgsl_embedding, wgsl_gated_act_mul_sep, wgsl_gated_act_mul_split, wgsl_kv_append,
-    wgsl_residual_rms_norm, wgsl_rms_norm, wgsl_rope, wgsl_softcap_tanh, wgsl_split_qkv,
+    wgsl_cast_f32_to_f16, wgsl_embedding, wgsl_gated_act_mul_sep, wgsl_gated_act_mul_split,
+    wgsl_kv_append, wgsl_residual_rms_norm, wgsl_rms_norm, wgsl_rope, wgsl_softcap_tanh,
+    wgsl_split_qkv,
 };
 
 const STAGING_CHUNK_BYTES: usize = 32 * 1024 * 1024;
@@ -45,6 +51,8 @@ pub mod pipe_names {
     pub const GEMV_F32: &str = "gemv_f32";
     pub const MATMUL_F32_F16: &str = "matmul_f32_f16";
     pub const MATMUL_F32_F32: &str = "matmul_f32_f32";
+    pub const CAST_F32_TO_F16: &str = "cast_f32_to_f16";
+    pub const COOPMAT_GEMM_F16: &str = "coopmat_gemm_f16";
     pub const EMBEDDING: &str = "embedding";
     pub const RMS_NORM: &str = "rms_norm";
     pub const RESIDUAL_RMS_NORM: &str = "residual_rms_norm";
@@ -161,6 +169,12 @@ impl VulkanFastDevice {
 
     pub fn pipeline_count(&self) -> usize {
         self.pipelines.pipeline_count()
+    }
+
+    /// Returns `true` when the `VK_KHR_cooperative_matrix` (`16x16x16 F16->F32`) Tensor Core
+    /// GEMM pipeline is compiled and ready (and not disabled by `HC4X_DISABLE_COOPMAT=1`).
+    pub fn has_coopmat_gemm(&self) -> bool {
+        self.pipelines.has_pipeline(pipe_names::COOPMAT_GEMM_F16)
     }
 
     /// Allocates a `DEVICE_LOCAL` storage buffer of at least `bytes` bytes (rounded up to >= 16).
@@ -364,6 +378,8 @@ impl VulkanFastDevice {
         }
 
         // Hardware dp4a (`OpSDot`) quant GEMV + Q8_1 activator quantizer when supported.
+        // Enable warp-native `subgroupAdd` only on uniform `subgroup_size == 32` hardware
+        // (NVIDIA/AMD wave32); Intel UHD variable-subgroup (8..32) uses clean smem reduction.
         if self.ctx.caps.supports_dp4a {
             let q8_spv = compile_wgsl_to_spv(
                 pipe_names::QUANTIZE_Q8_1,
@@ -374,16 +390,20 @@ impl VulkanFastDevice {
             self.pipelines
                 .ensure_pipeline(pipe_names::QUANTIZE_Q8_1, 2, "main", &q8_spv)?;
 
+            let sg32_exact = self.ctx.caps.supports_subgroup_arithmetic
+                && self.ctx.caps.min_subgroup_size == 32
+                && self.ctx.caps.max_subgroup_size == 32;
             let dp4a_flags = CompileFlags {
                 spirv_1_6: self.ctx.caps.spirv_1_6_supported,
                 dp4a: true,
+                subgroups: sg32_exact,
                 ..Default::default()
             };
             for q in [QuantType::Q4_0, QuantType::Q8_0, QuantType::Q4_K, QuantType::Q6_K] {
                 let key = pipe_names::gemv_dp4a(q);
                 let spv = compile_wgsl_to_spv(
                     key,
-                    &wgsl_gemv_quant_dp4a(q, false),
+                    &wgsl_gemv_quant_dp4a(q, sg32_exact),
                     "main",
                     dp4a_flags,
                 )?;
@@ -445,12 +465,29 @@ impl VulkanFastDevice {
             (pipe_names::SPLIT_QKV, 4, wgsl_split_qkv()),
             (pipe_names::ADD_IN_PLACE, 2, wgsl_add_in_place()),
             (pipe_names::SOFTCAP_TANH, 1, wgsl_softcap_tanh()),
+            (pipe_names::CAST_F32_TO_F16, 2, wgsl_cast_f32_to_f16()),
             (pipe_names::ARGMAX_STAGE1, 3, wgsl_argmax_stage1()),
             (pipe_names::ARGMAX_STAGE2, 3, wgsl_argmax_stage2()),
         ];
         for &(name, arity, wgsl) in ops {
             let spv = compile_wgsl_to_spv(name, wgsl, "main", base_flags)?;
             self.pipelines.ensure_pipeline(name, arity, "main", &spv)?;
+        }
+
+        // Hardware Tensor Cores (`VK_KHR_cooperative_matrix`, 16x16x16 F16->F32)
+        // Strict graceful fallback: skip when unsupported, disabled via HC4X_DISABLE_COOPMAT=1,
+        // or if pipeline compilation fails on an idiosyncratic driver.
+        let disable_coopmat = std::env::var("HC4X_DISABLE_COOPMAT").ok().as_deref() == Some("1");
+        if self.ctx.caps.coopmat_16x16x16_f16_f32 && !disable_coopmat {
+            let coop_spv = build_coopmat_gemm_f16_spv();
+            if let Err(err) =
+                self.pipelines
+                    .ensure_pipeline(pipe_names::COOPMAT_GEMM_F16, 4, "main", &coop_spv)
+            {
+                eprintln!(
+                    "[hc4rs] VK_KHR_cooperative_matrix pipeline unavailable ({err}); using TILE_32 F16 GEMM"
+                );
+            }
         }
 
         let attn_f16 = wgsl_attention_online_softmax(true);
@@ -485,7 +522,9 @@ impl VulkanFastDevice {
                 .begin_command_buffer(self.ctx.cmd_buf, &begin)
                 .map_err(|e| Hc4jError::Device(format!("begin_command_buffer: {e:?}")))?;
             if want_profile && let Some(qp) = self.ctx.query_pool {
-                self.ctx.device.cmd_reset_query_pool(self.ctx.cmd_buf, qp, 0, 64);
+                self.ctx
+                    .device
+                    .cmd_reset_query_pool(self.ctx.cmd_buf, qp, 0, FAST_QUERY_POOL_SIZE);
             }
         }
         self.active_batch = Some(BatchState::new(want_profile));
@@ -539,38 +578,59 @@ impl VulkanFastDevice {
 
             if batch.profile && let Some(qp) = self.ctx.query_pool {
                 match batch.active_stage {
-                    Some((prev_stage, start_q))
-                        if prev_stage != stage && batch.next_query + 2 <= 64 =>
-                    {
-                        let end_q = batch.next_query;
-                        batch.next_query += 1;
-                        self.ctx.device.cmd_write_timestamp(
-                            self.ctx.cmd_buf,
-                            vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-                            qp,
-                            end_q,
-                        );
-                        batch.stage_ranges.push((prev_stage, start_q, end_q));
-                        let new_start = batch.next_query;
-                        batch.next_query += 1;
-                        self.ctx.device.cmd_write_timestamp(
-                            self.ctx.cmd_buf,
-                            vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-                            qp,
-                            new_start,
-                        );
-                        batch.active_stage = Some((stage, new_start));
+                    Some((prev_stage, start_q)) if prev_stage != stage => {
+                        if batch.next_query + 2 <= FAST_QUERY_POOL_SIZE {
+                            let end_q = batch.next_query;
+                            batch.next_query += 1;
+                            self.ctx.device.cmd_write_timestamp(
+                                self.ctx.cmd_buf,
+                                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                                qp,
+                                end_q,
+                            );
+                            batch.stage_ranges.push((prev_stage, start_q, end_q));
+                            let new_start = batch.next_query;
+                            batch.next_query += 1;
+                            self.ctx.device.cmd_write_timestamp(
+                                self.ctx.cmd_buf,
+                                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                                qp,
+                                new_start,
+                            );
+                            batch.active_stage = Some((stage, new_start));
+                        } else if batch.next_query < FAST_QUERY_POOL_SIZE {
+                            // Query pool full: close prev_stage cleanly instead of dumping later stages into it.
+                            let end_q = batch.next_query;
+                            batch.next_query += 1;
+                            self.ctx.device.cmd_write_timestamp(
+                                self.ctx.cmd_buf,
+                                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                                qp,
+                                end_q,
+                            );
+                            batch.stage_ranges.push((prev_stage, start_q, end_q));
+                            batch.active_stage = None;
+                            batch.dropped_intervals += 1;
+                        } else {
+                            batch.active_stage = None;
+                            batch.dropped_intervals += 1;
+                        }
                     }
-                    None if batch.next_query < 63 => {
-                        let q = batch.next_query;
-                        batch.next_query += 1;
-                        self.ctx.device.cmd_write_timestamp(
-                            self.ctx.cmd_buf,
-                            vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-                            qp,
-                            q,
-                        );
-                        batch.active_stage = Some((stage, q));
+                    Some((prev_stage, _)) if prev_stage == stage => {}
+                    None => {
+                        if batch.next_query + 2 <= FAST_QUERY_POOL_SIZE {
+                            let q = batch.next_query;
+                            batch.next_query += 1;
+                            self.ctx.device.cmd_write_timestamp(
+                                self.ctx.cmd_buf,
+                                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                                qp,
+                                q,
+                            );
+                            batch.active_stage = Some((stage, q));
+                        } else {
+                            batch.dropped_intervals += 1;
+                        }
                     }
                     _ => {}
                 }
@@ -674,19 +734,20 @@ impl VulkanFastDevice {
             .ok_or(Hc4jError::InvalidParam("submit_batch without open batch"))?;
 
         unsafe {
-            if batch.profile
-                && let (Some(qp), Some((stage, start_q))) = (self.ctx.query_pool, batch.active_stage.take())
-                && batch.next_query < 64
-            {
-                let end_q = batch.next_query;
-                batch.next_query += 1;
-                self.ctx.device.cmd_write_timestamp(
-                    self.ctx.cmd_buf,
-                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-                    qp,
-                    end_q,
-                );
-                batch.stage_ranges.push((stage, start_q, end_q));
+            if batch.profile && let (Some(qp), Some((stage, start_q))) = (self.ctx.query_pool, batch.active_stage.take()) {
+                if batch.next_query < FAST_QUERY_POOL_SIZE {
+                    let end_q = batch.next_query;
+                    batch.next_query += 1;
+                    self.ctx.device.cmd_write_timestamp(
+                        self.ctx.cmd_buf,
+                        vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                        qp,
+                        end_q,
+                    );
+                    batch.stage_ranges.push((stage, start_q, end_q));
+                } else {
+                    batch.dropped_intervals += 1;
+                }
             }
 
             if let Some((src, bytes)) = trailing_readback {
@@ -731,6 +792,7 @@ impl VulkanFastDevice {
                 .end_command_buffer(self.ctx.cmd_buf)
                 .map_err(|e| Hc4jError::Device(format!("end_command_buffer: {e:?}")))?;
 
+            let cpu_encode_ms = batch.encode_start.elapsed().as_secs_f64() * 1000.0;
             let cbs = [self.ctx.cmd_buf];
             let submit = vk::SubmitInfo::default().command_buffers(&cbs);
             self.ctx
@@ -745,33 +807,35 @@ impl VulkanFastDevice {
                 .device
                 .reset_fences(&[self.ctx.fence])
                 .map_err(|e| Hc4jError::Device(format!("reset_fences: {e:?}")))?;
-        }
 
-        let mut profiler = FastOpProfiler::default();
-        if batch.profile && batch.next_query > 1 && let Some(qp) = self.ctx.query_pool {
-            let count = batch.next_query as usize;
-            let mut stamps = vec![0u64; count];
-            let res = unsafe {
-                self.ctx.device.get_query_pool_results(
+            let mut profiler = FastOpProfiler::default();
+            if batch.profile {
+                profiler.cpu_encode_ms = cpu_encode_ms;
+                profiler.dropped_intervals = batch.dropped_intervals;
+            }
+            if batch.profile && batch.next_query > 1 && let Some(qp) = self.ctx.query_pool {
+                let count = batch.next_query as usize;
+                let mut stamps = vec![0u64; count];
+                let res = self.ctx.device.get_query_pool_results(
                     qp,
                     0,
                     &mut stamps,
                     vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
-                )
-            };
-            if res.is_ok() {
-                let ns_per_tick = f64::from(self.ctx.caps.timestamp_period_ns);
-                for (stage, sq, eq) in batch.stage_ranges {
-                    let t0 = stamps[sq as usize];
-                    let t1 = stamps[eq as usize];
-                    let dt_ms = (t1.saturating_sub(t0) as f64) * ns_per_tick / 1_000_000.0;
-                    profiler.add_sample(stage, dt_ms);
+                );
+                if res.is_ok() {
+                    let ns_per_tick = f64::from(self.ctx.caps.timestamp_period_ns);
+                    for &(stage, sq, eq) in &batch.stage_ranges {
+                        let t0 = stamps[sq as usize];
+                        let t1 = stamps[eq as usize];
+                        let dt_ms = (t1.saturating_sub(t0) as f64) * ns_per_tick / 1_000_000.0;
+                        profiler.add_sample(stage, dt_ms);
+                    }
+                    profiler.calls = 1;
                 }
-                profiler.calls = 1;
             }
-        }
 
-        Ok(profiler)
+            Ok(profiler)
+        }
     }
 
     /// Closes the command buffer, copies 4 bytes from `src_u32` into the persistently mapped
@@ -871,7 +935,7 @@ mod tests {
             num_groups as u32,
             1,
             1,
-            ProfileStage::LmHeadArgmax,
+            ProfileStage::Argmax,
             false,
         )
         .unwrap();
@@ -882,13 +946,88 @@ mod tests {
             1,
             1,
             1,
-            ProfileStage::LmHeadArgmax,
+            ProfileStage::Argmax,
             true,
         )
         .unwrap();
         let (got, profiler) = dev.submit_batch_read_u32(&b_out).unwrap();
         assert_eq!(got, winner as u32);
         eprintln!("argmax 151936 profiler: {}", profiler.format_summary(1));
+    }
+
+    #[test]
+    fn profiler_records_balanced_intervals_across_40_layers() {
+        if !is_available() {
+            return;
+        }
+        let mut dev = VulkanFastDevice::new().expect("VulkanFastDevice::new");
+        let a = dev.alloc_device(256 * 4).unwrap();
+        let b = dev.alloc_device(256 * 4).unwrap();
+        dev.upload_f32(&a, &vec![1.0f32; 256]).unwrap();
+        dev.upload_f32(&b, &vec![0.5f32; 256]).unwrap();
+        let set_add = dev.alloc_descriptor_set(&[&a, &b]).unwrap();
+        let set_rope = dev.alloc_descriptor_set(&[&a]).unwrap();
+        let pc_add = push_words(&[256u32]);
+        let pc_rope = push_words(&[1u32, 1u32, 4u32, 64u32, 0u32, 0u32, 10000.0f32.to_bits(), 1.0f32.to_bits()]);
+
+        dev.begin_batch(true).unwrap();
+        for _layer in 0..40 {
+            for stage in [
+                ProfileStage::Norm,
+                ProfileStage::QkvProj,
+                ProfileStage::RopeKv,
+                ProfileStage::Attention,
+                ProfileStage::OProj,
+                ProfileStage::Mlp,
+            ] {
+                if stage == ProfileStage::RopeKv {
+                    dev.dispatch(pipe_names::ROPE, set_rope, &pc_rope, 1, 1, 1, stage, true)
+                        .unwrap();
+                } else {
+                    dev.dispatch(pipe_names::ADD_IN_PLACE, set_add, &pc_add, 1, 1, 1, stage, true)
+                        .unwrap();
+                }
+            }
+        }
+        dev.dispatch(
+            pipe_names::ADD_IN_PLACE,
+            set_add,
+            &pc_add,
+            1,
+            1,
+            1,
+            ProfileStage::LmHead,
+            true,
+        )
+        .unwrap();
+        dev.dispatch(
+            pipe_names::ADD_IN_PLACE,
+            set_add,
+            &pc_add,
+            1,
+            1,
+            1,
+            ProfileStage::Argmax,
+            true,
+        )
+        .unwrap();
+        let prof = dev.submit_batch_sync().unwrap();
+        assert_eq!(prof.dropped_intervals, 0, "profiler should not overflow 4096-query pool");
+        assert!(
+            prof.recorded_intervals >= 242,
+            "expected >= 242 intervals across 40 layers, got {}",
+            prof.recorded_intervals
+        );
+        if dev.caps().timestamp_period_ns > 0.0 {
+            assert!(prof.total_gpu_ms > 0.0, "total GPU ms should be > 0");
+            assert!(prof.cpu_encode_ms > 0.0, "cpu_encode_ms should be > 0");
+            assert!(
+                prof.rope_kv_ms < prof.total_gpu_ms * 0.5,
+                "rope_kv_ms ({}) must not absorb the rest of the 40-layer batch (total {})",
+                prof.rope_kv_ms,
+                prof.total_gpu_ms
+            );
+        }
     }
 
     #[test]
@@ -971,7 +1110,7 @@ mod tests {
                     pipe_names::gemv_dp4a(q),
                     set_dp4a,
                     &push_words(&[n as u32, k as u32, 1]),
-                    n.div_ceil(4) as u32,
+                    n.div_ceil(gemv_dp4a_rows_per_wg() as usize) as u32,
                     1,
                     1,
                     ProfileStage::Mlp,
@@ -1011,12 +1150,11 @@ mod tests {
             let set_deq = dev.alloc_descriptor_set(&[&b_w, &b_wf16]).unwrap();
             let set_mm = dev.alloc_descriptor_set(&[&b_am, &b_wf16, &b_bias, &b_cm]).unwrap();
             dev.begin_batch(false).unwrap();
-            let total_pairs = (n * k) / 2;
             dev.dispatch(
                 pipe_names::dequant_f16(q),
                 set_deq,
                 &push_words(&[n as u32, k as u32]),
-                total_pairs.div_ceil(256) as u32,
+                dequant_dispatch_x(q, n, k),
                 1,
                 1,
                 ProfileStage::Mlp,
@@ -1028,7 +1166,7 @@ mod tests {
                 set_mm,
                 &push_words(&[m as u32, k as u32, n as u32, 1]),
                 n.div_ceil(64) as u32,
-                m.div_ceil(64) as u32,
+                m.div_ceil(32) as u32,
                 1,
                 ProfileStage::Mlp,
                 true,
@@ -1192,6 +1330,113 @@ mod tests {
                 got_attn[i],
                 cpu_ref[i]
             );
+        }
+    }
+
+    #[test]
+    fn coopmat_gemm_f16_parity_if_supported() {
+        if !is_available() {
+            return;
+        }
+        let mut dev = VulkanFastDevice::new().expect("VulkanFastDevice::new");
+        if !dev.has_coopmat_gemm() {
+            eprintln!("coopmat_gemm_f16 skipped (coopmat_16x16x16_f16_f32=false on this GPU)");
+            return;
+        }
+
+        for &(m, k, n, with_bias) in &[(64usize, 64usize, 64usize, false), (113, 256, 131, true)] {
+            let a_f32: Vec<f32> = (0..m * k)
+                .map(|i| (((i * 19 + 7) % 41) as f32 - 20.0) * 0.04)
+                .collect();
+            let b_f32: Vec<f32> = (0..n * k)
+                .map(|i| (((i * 13 + 3) % 37) as f32 - 18.0) * 0.03)
+                .collect();
+            let bias: Vec<f32> = (0..n).map(|i| (i as f32) * 0.05 - 1.5).collect();
+
+            let mut a_f16_bytes = Vec::with_capacity(m * k * 2);
+            let mut a_q = vec![0.0f32; m * k];
+            for (i, &x) in a_f32.iter().enumerate() {
+                let bits = f32_to_f16_bits(x);
+                a_f16_bytes.extend_from_slice(&bits.to_le_bytes());
+                a_q[i] = cpu_f16_to_f32(bits);
+            }
+            let mut b_f16_bytes = Vec::with_capacity(n * k * 2);
+            let mut b_q = vec![0.0f32; n * k];
+            for (i, &x) in b_f32.iter().enumerate() {
+                let bits = f32_to_f16_bits(x);
+                b_f16_bytes.extend_from_slice(&bits.to_le_bytes());
+                b_q[i] = cpu_f16_to_f32(bits);
+            }
+
+            let mut cpu_ref = vec![0.0f32; m * n];
+            for r in 0..m {
+                for c in 0..n {
+                    let mut sum = 0.0f32;
+                    for kk in 0..k {
+                        sum += a_q[r * k + kk] * b_q[c * k + kk];
+                    }
+                    if with_bias {
+                        sum += bias[c];
+                    }
+                    cpu_ref[r * n + c] = sum;
+                }
+            }
+
+            let b_af32 = dev.alloc_device((m * k * 4) as u64).unwrap();
+            let b_af16 = dev.alloc_device((m * k * 2).max(16) as u64).unwrap();
+            let b_bf16 = dev.alloc_device((n * k * 2).max(16) as u64).unwrap();
+            let b_bias = dev.alloc_device((n * 4) as u64).unwrap();
+            let b_out = dev.alloc_device((m * n * 4) as u64).unwrap();
+            dev.upload_f32(&b_af32, &a_f32).unwrap();
+            dev.upload_buf_bytes(&b_bf16, &b_f16_bytes).unwrap();
+            dev.upload_f32(&b_bias, &bias).unwrap();
+
+            let set_cast = dev.alloc_descriptor_set(&[&b_af32, &b_af16]).unwrap();
+            let set_mm = dev
+                .alloc_linear_descriptor_set(
+                    &b_af16,
+                    &b_bf16,
+                    if with_bias { Some(&b_bias) } else { None },
+                    &b_out,
+                    false,
+                )
+                .unwrap();
+
+            dev.begin_batch(false).unwrap();
+            let n_pairs = (m * k) / 2;
+            dev.dispatch(
+                pipe_names::CAST_F32_TO_F16,
+                set_cast,
+                &push_words(&[n_pairs as u32]),
+                n_pairs.div_ceil(256) as u32,
+                1,
+                1,
+                ProfileStage::Mlp,
+                false,
+            )
+            .unwrap();
+            dev.dispatch(
+                pipe_names::COOPMAT_GEMM_F16,
+                set_mm,
+                &push_words(&[m as u32, k as u32, n as u32, u32::from(with_bias)]),
+                n.div_ceil(64) as u32,
+                m.div_ceil(64) as u32,
+                1,
+                ProfileStage::Mlp,
+                true,
+            )
+            .unwrap();
+            dev.submit_batch_sync().unwrap();
+            let got = dev.download_f32(&b_out, m * n).unwrap();
+            for i in 0..m * n {
+                let err = (got[i] - cpu_ref[i]).abs();
+                assert!(
+                    err < 0.05,
+                    "coopmat ({m}x{k}x{n}, bias={with_bias}) idx {i}: got {} vs ref {}",
+                    got[i],
+                    cpu_ref[i]
+                );
+            }
         }
     }
 }

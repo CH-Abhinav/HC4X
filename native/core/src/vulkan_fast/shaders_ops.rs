@@ -670,6 +670,31 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 "#
 }
 
+/// Converts `[n]` `f32` tensor into packed `F16` (`n / 2` `u32` words) for Tensor Core GEMM.
+/// Bindings: `0: Src (f32)`, `1: DstF16 (u32)`.
+/// Dispatch: `(ceil((n / 2) / 256), 1, 1)`, `@workgroup_size(256, 1, 1)`.
+pub fn wgsl_cast_f32_to_f16() -> &'static str {
+    r#"
+struct Pc {
+    n_pairs: u32,
+}
+var<immediate> pc: Pc;
+
+@group(0) @binding(0) var<storage, read> Src: array<f32>;
+@group(0) @binding(1) var<storage, read_write> DstF16: array<u32>;
+
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let p = gid.x;
+    if (p >= pc.n_pairs) {
+        return;
+    }
+    let idx = p * 2u;
+    DstF16[p] = pack2x16float(vec2<f32>(Src[idx], Src[idx + 1u]));
+}
+"#
+}
+
 /// Parallel GPU Argmax Stage 1: reduces `[N]` `f32` logits into `num_groups` partial `(val, idx)`.
 /// Bindings: `0: Logits (f32)`, `1: PartialVals (f32)`, `2: PartialIdxs (u32)`.
 /// Dispatch: `(num_groups, 1, 1)`, `@workgroup_size(256, 1, 1)` where `num_groups <= 256`.
@@ -804,6 +829,7 @@ mod tests {
             ("split_qkv", wgsl_split_qkv()),
             ("add_in_place", wgsl_add_in_place()),
             ("softcap_tanh", wgsl_softcap_tanh()),
+            ("cast_f32_to_f16", wgsl_cast_f32_to_f16()),
             ("argmax_stage1", wgsl_argmax_stage1()),
             ("argmax_stage2", wgsl_argmax_stage2()),
         ];

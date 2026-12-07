@@ -23,6 +23,10 @@ pub(crate) fn shared_entry() -> Hc4jResult<&'static ash::Entry> {
     }
 }
 
+/// Maximum hardware TIMESTAMP queries per command buffer (`4096` = 2048 intervals,
+/// covering 100+ layer models without silent truncation).
+pub const FAST_QUERY_POOL_SIZE: u32 = 4096;
+
 /// Hardware capabilities probed for a `vulkan_fast` physical device.
 #[derive(Clone, Debug)]
 pub struct VulkanFastCaps {
@@ -48,6 +52,7 @@ pub struct VulkanFastCaps {
     pub supports_int8: bool,
     pub supports_dp4a: bool,
     pub supports_coopmat: bool,
+    pub coopmat_16x16x16_f16_f32: bool,
     pub coopmat_k_sizes: Vec<u32>,
     pub timestamp_period_ns: f32,
     pub supports_timestamps: bool,
@@ -57,18 +62,20 @@ pub struct VulkanFastCaps {
 impl VulkanFastCaps {
     /// Human-readable one-line capability summary for `hc4x info`.
     pub fn summary_line(&self) -> String {
-        let coop = if self.supports_coopmat {
+        let coop = if self.coopmat_16x16x16_f16_f32 {
+            "true(16x16x16)".to_owned()
+        } else if self.supports_coopmat {
             if self.coopmat_k_sizes.is_empty() {
                 "true".to_owned()
             } else {
-                let ks: Vec<String> = self.coopmat_k_sizes.iter().map(|k| k.to_string()).collect();
+                let ks: Vec<String> = self.coopmat_k_sizes.iter().map(ToString::to_string).collect();
                 format!("true(K={})", ks.join(","))
             }
         } else {
             "false".to_owned()
         };
         format!(
-            "Vulkan {}.{}.{} [{}], dp4a={}, f16={}, int8={}, subgroups={}-{} (arith={}, shuffle={}), push_const={}B, coopmat_probe={}",
+            "Vulkan {}.{}.{} [{}], dp4a={}, f16={}, int8={}, subgroups={}-{} (arith={}, shuffle={}), push_const={}B, coopmat_f16_f32={}",
             self.api_version_major,
             self.api_version_minor,
             self.api_version_patch,
@@ -327,6 +334,7 @@ fn probe_physical_device(
     let mut f16_int8_feats = vk::PhysicalDeviceShaderFloat16Int8Features::default();
     let mut storage_8_feats = vk::PhysicalDevice8BitStorageFeatures::default();
     let mut dp4a_feats = vk::PhysicalDeviceShaderIntegerDotProductFeatures::default();
+    let mut coopmat_feats = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
 
     let mut feats2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut storage_16);
     if eff_minor >= 2 {
@@ -346,6 +354,9 @@ fn probe_physical_device(
         if ext_dp4a_name {
             feats2 = feats2.push_next(&mut dp4a_feats);
         }
+    }
+    if ext_coopmat {
+        feats2 = feats2.push_next(&mut coopmat_feats);
     }
     unsafe { instance.get_physical_device_features2(pd, &mut feats2) };
 
@@ -406,12 +417,14 @@ fn probe_physical_device(
             .supported_operations
             .contains(vk::SubgroupFeatureFlags::SHUFFLE);
 
-    // Probe VK_KHR_cooperative_matrix capability cleanly for `hc4x info` (for Prompt #18B-2).
+    // Probe VK_KHR_cooperative_matrix capability cleanly for `hc4x info` and Tensor Core prefill.
     let mut coopmat_k_sizes = Vec::new();
     let mut supports_coopmat = false;
+    let mut coopmat_16x16x16_f16_f32 = false;
+    let coopmat_hw_enabled = ext_coopmat && coopmat_feats.cooperative_matrix == vk::TRUE;
     if ext_coopmat {
         let cm_ext = ash::khr::cooperative_matrix::Instance::new(
-            &shared_entry().ok()?.clone(),
+            shared_entry().ok()?,
             instance,
         );
         // SAFETY: Query-only Vulkan extension call on valid physical device.
@@ -428,6 +441,18 @@ fn probe_physical_device(
                     supports_coopmat = true;
                     if !coopmat_k_sizes.contains(&p.k_size) {
                         coopmat_k_sizes.push(p.k_size);
+                    }
+                    if coopmat_hw_enabled
+                        && supports_f16_shader
+                        && supports_16bit_storage
+                        && subgroup_size == 32
+                        && p.m_size == 16
+                        && p.n_size == 16
+                        && p.k_size == 16
+                        && p.c_type == vk::ComponentTypeKHR::FLOAT32
+                        && p.result_type == vk::ComponentTypeKHR::FLOAT32
+                    {
+                        coopmat_16x16x16_f16_f32 = true;
                     }
                 }
             }
@@ -458,6 +483,7 @@ fn probe_physical_device(
         supports_int8: supports_int8_shader && supports_8bit_storage,
         supports_dp4a,
         supports_coopmat,
+        coopmat_16x16x16_f16_f32,
         coopmat_k_sizes,
         timestamp_period_ns: basic_props.limits.timestamp_period,
         supports_timestamps: timestamp_valid_bits > 0 && basic_props.limits.timestamp_period > 0.0,
@@ -588,6 +614,8 @@ pub fn create_context() -> Hc4jResult<Arc<VulkanFastContext>> {
         .storage_buffer8_bit_access(chosen.caps.supports_int8);
     let mut dp4a_khr = vk::PhysicalDeviceShaderIntegerDotProductFeatures::default()
         .shader_integer_dot_product(chosen.caps.supports_dp4a);
+    let mut coopmat_enable = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default()
+        .cooperative_matrix(chosen.caps.coopmat_16x16x16_f16_f32);
 
     let mut feats2 = vk::PhysicalDeviceFeatures2::default();
     if chosen.supports_16bit_storage {
@@ -614,6 +642,10 @@ pub fn create_context() -> Hc4jResult<Arc<VulkanFastContext>> {
             ext_ptrs.push(vk::KHR_SHADER_INTEGER_DOT_PRODUCT_NAME.as_ptr());
             feats2 = feats2.push_next(&mut dp4a_khr);
         }
+    }
+    if chosen.caps.coopmat_16x16x16_f16_f32 {
+        ext_ptrs.push(vk::KHR_COOPERATIVE_MATRIX_NAME.as_ptr());
+        feats2 = feats2.push_next(&mut coopmat_enable);
     }
 
     let dev_info = vk::DeviceCreateInfo::default()
@@ -681,7 +713,7 @@ pub fn create_context() -> Hc4jResult<Arc<VulkanFastContext>> {
     let query_pool = if chosen.timestamp_valid_bits > 0 && chosen.caps.timestamp_period_ns > 0.0 {
         let qp_info = vk::QueryPoolCreateInfo::default()
             .query_type(vk::QueryType::TIMESTAMP)
-            .query_count(64);
+            .query_count(FAST_QUERY_POOL_SIZE);
         unsafe { device.create_query_pool(&qp_info, None) }.ok()
     } else {
         None
