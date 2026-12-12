@@ -1429,8 +1429,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
 
     for (var i = 0u; i < 8u; i = i + 1u) {{
         let l0 = i * 4u;
-        let qlw = read_u32_raw(ql_base + l0) >> ql_shift;
-        let qhw = read_u32_raw(qh_base + l0) >> qh_shift;
+        let qlw = read_u32_even(ql_base + l0) >> ql_shift;
+        let qhw = read_u32_even(qh_base + l0) >> qh_shift;
         let ds = select(ds0, ds1, i >= 4u);
 
         let q0 = f32(i32((qlw & 0x0Fu) | ((qhw & 3u) << 4u)) - 32) * ds;

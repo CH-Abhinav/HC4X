@@ -26,7 +26,7 @@ pub use shaders::{dequant_dispatch_x, gemv_dp4a_rows_per_wg, quantize_q8_1_dispa
 /// do not need a direct dependency on `ash`.
 pub type FastDescriptorSet = vk::DescriptorSet;
 
-use coopmat::build_coopmat_gemm_f16_spv;
+use coopmat::{build_coopmat_gemm_f16_spv, build_coopmat_gemm_q4k_spv};
 use pipeline::BatchState;
 use shaders::{
     CompileFlags, compile_wgsl_to_spv, wgsl_dequant_to_f16, wgsl_gemv_float,
@@ -53,6 +53,7 @@ pub mod pipe_names {
     pub const MATMUL_F32_F32: &str = "matmul_f32_f32";
     pub const CAST_F32_TO_F16: &str = "cast_f32_to_f16";
     pub const COOPMAT_GEMM_F16: &str = "coopmat_gemm_f16";
+    pub const COOPMAT_GEMM_Q4K: &str = "coopmat_gemm_q4k";
     pub const EMBEDDING: &str = "embedding";
     pub const RMS_NORM: &str = "rms_norm";
     pub const RMS_NORM_VEC4: &str = "rms_norm_vec4";
@@ -118,6 +119,7 @@ pub struct VulkanFastDevice {
     active_batch: Option<BatchState>,
     stage_ranges_scratch: Vec<(ProfileStage, u32, u32)>,
     stamps_scratch: Vec<u64>,
+    pending_query_resets: u32,
 }
 
 impl VulkanFastDevice {
@@ -139,6 +141,7 @@ impl VulkanFastDevice {
             active_batch: None,
             stage_ranges_scratch: Vec::with_capacity(512),
             stamps_scratch: Vec::with_capacity(1024),
+            pending_query_resets: FAST_QUERY_POOL_SIZE,
         };
         let zeros = [0u8; 16];
         dev.upload_bytes(dev.dummy_bias.buffer, dev.dummy_bias.size, &zeros)?;
@@ -195,6 +198,12 @@ impl VulkanFastDevice {
     /// GEMM pipeline is compiled and ready (and not disabled by `HC4X_DISABLE_COOPMAT=1`).
     pub fn has_coopmat_gemm(&self) -> bool {
         self.pipelines.has_pipeline(pipe_names::COOPMAT_GEMM_F16)
+    }
+
+    /// Returns `true` when fused `Q4_K` direct-to-shared-memory `VK_KHR_cooperative_matrix`
+    /// Tensor Core GEMM (`coopmat_gemm_q4k`) is compiled and ready.
+    pub fn has_coopmat_q4k_gemm(&self) -> bool {
+        self.pipelines.has_pipeline(pipe_names::COOPMAT_GEMM_Q4K)
     }
 
     /// Allocates a `DEVICE_LOCAL` storage buffer of at least `bytes` bytes (rounded up to >= 16).
@@ -525,7 +534,16 @@ impl VulkanFastDevice {
                     .ensure_pipeline(pipe_names::COOPMAT_GEMM_F16, 4, "main", &coop_spv)
             {
                 eprintln!(
-                    "[hc4rs] VK_KHR_cooperative_matrix pipeline unavailable ({err}); using TILE_32 F16 GEMM"
+                    "[hc4rs] VK_KHR_cooperative_matrix F16 pipeline unavailable ({err}); using TILE_32 F16 GEMM"
+                );
+            }
+            let coop_q4k_spv = build_coopmat_gemm_q4k_spv();
+            if let Err(err) =
+                self.pipelines
+                    .ensure_pipeline(pipe_names::COOPMAT_GEMM_Q4K, 4, "main", &coop_q4k_spv)
+            {
+                eprintln!(
+                    "[hc4rs] VK_KHR_cooperative_matrix Q4_K pipeline unavailable ({err}); using dequant+F16 GEMM"
                 );
             }
         }
@@ -564,20 +582,22 @@ impl VulkanFastDevice {
         }
         let want_profile = profile && self.ctx.query_pool.is_some();
         unsafe {
-            self.ctx
-                .device
-                .reset_command_buffer(self.ctx.cmd_buf, vk::CommandBufferResetFlags::empty())
-                .map_err(|e| Hc4jError::Device(format!("reset_command_buffer: {e:?}")))?;
             let begin = vk::CommandBufferBeginInfo::default()
                 .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
             self.ctx
                 .device
                 .begin_command_buffer(self.ctx.cmd_buf, &begin)
                 .map_err(|e| Hc4jError::Device(format!("begin_command_buffer: {e:?}")))?;
-            if want_profile && let Some(qp) = self.ctx.query_pool {
-                self.ctx
-                    .device
-                    .cmd_reset_query_pool(self.ctx.cmd_buf, qp, 0, FAST_QUERY_POOL_SIZE);
+            if want_profile
+                && self.pending_query_resets > 0
+                && let Some(qp) = self.ctx.query_pool
+            {
+                self.ctx.device.cmd_reset_query_pool(
+                    self.ctx.cmd_buf,
+                    qp,
+                    0,
+                    self.pending_query_resets,
+                );
             }
         }
         let scratch = std::mem::take(&mut self.stage_ranges_scratch);
@@ -731,14 +751,18 @@ impl VulkanFastDevice {
                 );
                 batch.last_pipeline = pipe.pipeline;
             }
-            self.ctx.device.cmd_bind_descriptor_sets(
-                self.ctx.cmd_buf,
-                vk::PipelineBindPoint::COMPUTE,
-                pipe.layout,
-                0,
-                &[set],
-                &[],
-            );
+            if batch.last_layout != pipe.layout || batch.last_set != set {
+                self.ctx.device.cmd_bind_descriptor_sets(
+                    self.ctx.cmd_buf,
+                    vk::PipelineBindPoint::COMPUTE,
+                    pipe.layout,
+                    0,
+                    &[set],
+                    &[],
+                );
+                batch.last_layout = pipe.layout;
+                batch.last_set = set;
+            }
             if !push_bytes.is_empty() {
                 self.ctx.device.cmd_push_constants(
                     self.ctx.cmd_buf,
@@ -926,6 +950,9 @@ impl VulkanFastDevice {
                 }
             }
 
+            if batch.profile {
+                self.pending_query_resets = batch.next_query;
+            }
             self.stage_ranges_scratch = batch.stage_ranges;
             Ok(profiler)
         }
@@ -1582,6 +1609,109 @@ mod tests {
                 assert!(
                     err < 0.05,
                     "coopmat ({m}x{k}x{n}, bias={with_bias}) idx {i}: got {} vs ref {}",
+                    got[i],
+                    cpu_ref[i]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn coopmat_gemm_q4k_parity_if_supported() {
+        if !is_available() {
+            return;
+        }
+        let mut dev = VulkanFastDevice::new().expect("VulkanFastDevice::new");
+        if !dev.has_coopmat_q4k_gemm() {
+            eprintln!("coopmat_gemm_q4k skipped (coopmat_16x16x16_f16_f32=false on this GPU)");
+            return;
+        }
+
+        for &(m, k, n, with_bias) in &[
+            (64usize, 256usize, 128usize, false),
+            (113, 512, 131, true),
+        ] {
+            let a_f32: Vec<f32> = (0..m * k)
+                .map(|i| (((i * 19 + 7) % 41) as f32 - 20.0) * 0.03)
+                .collect();
+            let b_src: Vec<f32> = (0..n * k)
+                .map(|i| (((i * 17 + 5) % 37) as f32 - 18.0) * 0.025)
+                .collect();
+            let bias: Vec<f32> = (0..n).map(|i| (i as f32) * 0.02 - 1.0).collect();
+
+            let mut a_q = vec![0.0f32; m * k];
+            for (i, &x) in a_f32.iter().enumerate() {
+                a_q[i] = cpu_f16_to_f32(f32_to_f16_bits(x));
+            }
+            let b_q4k_bytes = quantize_row_cpu(QuantType::Q4_K, &b_src).unwrap();
+            let mut b_deq = vec![0.0f32; n * k];
+            dequantize_row_cpu(QuantType::Q4_K, &b_q4k_bytes, &mut b_deq).unwrap();
+
+            let mut cpu_ref = vec![0.0f64; m * n];
+            for r in 0..m {
+                for c in 0..n {
+                    let mut sum = 0.0f64;
+                    for kk in 0..k {
+                        sum += f64::from(a_q[r * k + kk]) * f64::from(b_deq[c * k + kk]);
+                    }
+                    if with_bias {
+                        sum += f64::from(bias[c]);
+                    }
+                    cpu_ref[r * n + c] = sum;
+                }
+            }
+
+            let b_af32 = dev.alloc_device((m * k * 4) as u64).unwrap();
+            let b_af16 = dev.alloc_device((m * k * 2).max(16) as u64).unwrap();
+            let b_bq4k = dev.alloc_device((b_q4k_bytes.len() as u64).max(16)).unwrap();
+            let b_bias = dev.alloc_device((n * 4) as u64).unwrap();
+            let b_out = dev.alloc_device((m * n * 4) as u64).unwrap();
+            dev.upload_f32(&b_af32, &a_f32).unwrap();
+            dev.upload_buf_bytes(&b_bq4k, &b_q4k_bytes).unwrap();
+            dev.upload_f32(&b_bias, &bias).unwrap();
+
+            let set_cast = dev.alloc_descriptor_set(&[&b_af32, &b_af16]).unwrap();
+            let set_mm = dev
+                .alloc_linear_descriptor_set(
+                    &b_af16,
+                    &b_bq4k,
+                    if with_bias { Some(&b_bias) } else { None },
+                    &b_out,
+                    false,
+                )
+                .unwrap();
+
+            dev.begin_batch(false).unwrap();
+            let n_pairs = (m * k) / 2;
+            dev.dispatch(
+                pipe_names::CAST_F32_TO_F16,
+                set_cast,
+                &push_words(&[n_pairs as u32]),
+                n_pairs.div_ceil(256) as u32,
+                1,
+                1,
+                ProfileStage::Mlp,
+                false,
+            )
+            .unwrap();
+            dev.dispatch(
+                pipe_names::COOPMAT_GEMM_Q4K,
+                set_mm,
+                &push_words(&[m as u32, k as u32, n as u32, u32::from(with_bias)]),
+                n.div_ceil(128) as u32,
+                m.div_ceil(64) as u32,
+                1,
+                ProfileStage::Mlp,
+                true,
+            )
+            .unwrap();
+            dev.submit_batch_sync().unwrap();
+            let got = dev.download_f32(&b_out, m * n).unwrap();
+            for i in 0..m * n {
+                let err = (f64::from(got[i]) - cpu_ref[i]).abs();
+                assert!(
+                    err <= 3e-2,
+                    "coopmat_q4k ({m}x{k}x{n}, bias={with_bias}) idx {i}: got {} vs ref {} (err {err})",
                     got[i],
                     cpu_ref[i]
                 );

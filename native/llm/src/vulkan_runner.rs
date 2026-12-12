@@ -173,7 +173,7 @@ struct DecodeLayerSets {
     down_proj: FastDescriptorSet,
     down_proj_pipe: FastPipeline,
     post_ffn_norm: Option<FastDescriptorSet>,
-    res_add_down: FastDescriptorSet,
+    res_next_norm: FastDescriptorSet,
 }
 
 #[derive(Clone, Copy)]
@@ -189,7 +189,6 @@ struct DecodePipes {
     attn: FastPipeline,
     gated_split: FastPipeline,
     gated_sep: FastPipeline,
-    add_in_place: FastPipeline,
     softcap_tanh: FastPipeline,
     argmax_stage1: FastPipeline,
     argmax_stage2: FastPipeline,
@@ -867,7 +866,12 @@ impl VulkanFastRunner {
                 .as_ref()
                 .map(|pn| dev.alloc_descriptor_set(&[&down_out, pn, &down_out]))
                 .transpose()?;
-            let res_add_down = dev.alloc_descriptor_set(&[&x, &down_out])?;
+            let next_norm_w = if l_idx + 1 < layers.len() {
+                &layers[l_idx + 1].attn_norm
+            } else {
+                &output_norm
+            };
+            let res_next_norm = dev.alloc_descriptor_set(&[&x, &down_out, next_norm_w, &x_norm])?;
 
             let qkv_pipe = layer
                 .qkv_proj
@@ -935,7 +939,7 @@ impl VulkanFastRunner {
                 down_proj,
                 down_proj_pipe,
                 post_ffn_norm,
-                res_add_down,
+                res_next_norm,
             });
         }
 
@@ -987,7 +991,6 @@ impl VulkanFastRunner {
             })?,
             gated_split: dev.pipeline_handle(pipe_names::GATED_SPLIT)?,
             gated_sep: dev.pipeline_handle(pipe_names::GATED_SEP)?,
-            add_in_place: dev.pipeline_handle(pipe_names::ADD_IN_PLACE)?,
             softcap_tanh: dev.pipeline_handle(pipe_names::SOFTCAP_TANH)?,
             argmax_stage1: dev.pipeline_handle(pipe_names::ARGMAX_STAGE1)?,
             argmax_stage2: dev.pipeline_handle(pipe_names::ARGMAX_STAGE2)?,
@@ -1172,16 +1175,11 @@ impl VulkanFastRunner {
         let rope_q_gx = (rope_pairs_q as u32).div_ceil(256);
         let rope_k_gx = (rope_pairs_k as u32).div_ceil(256);
         let gated_gx = (inter as u32).div_ceil(256);
-        let add_gx = (h as u32).div_ceil(256);
 
-        for l in 0..self.layers.len() {
-            let layer = &self.layers[l];
-            let ls = &self.layer_sets[l];
-
-            // Attn RMSNorm
+        if let Some(ls0) = self.layer_sets.first() {
             self.dev.dispatch_fast(
                 pipes.rms_norm,
-                ls.attn_norm,
+                ls0.attn_norm,
                 &norm_pc,
                 1,
                 1,
@@ -1189,8 +1187,13 @@ impl VulkanFastRunner {
                 ProfileStage::Norm,
                 true,
             )?;
+        }
 
-            // QKV Projections
+        for l in 0..self.layers.len() {
+            let layer = &self.layers[l];
+            let ls = &self.layer_sets[l];
+
+            // QKV Projections (attn_norm already materialized into `x_norm` above or by prev layer)
             if let (Some(w), Some(set), Some(qkv_pipe)) = (&layer.qkv_proj, ls.qkv, ls.qkv_pipe) {
                 if w.needs_q8_1(use_dp4a) {
                     self.dev.dispatch_fast(
@@ -1536,11 +1539,12 @@ impl VulkanFastRunner {
                 )?;
             }
 
+            // Fused Residual Add + Next Attn RMSNorm (or Output RMSNorm on last layer)
             self.dev.dispatch_fast(
-                pipes.add_in_place,
-                ls.res_add_down,
-                &[h as u32],
-                add_gx,
+                pipes.res_rms_norm,
+                ls.res_next_norm,
+                &norm_pc,
+                1,
                 1,
                 1,
                 ProfileStage::Norm,
@@ -1548,17 +1552,18 @@ impl VulkanFastRunner {
             )?;
         }
 
-        // Final RMSNorm -> LM Head -> Optional Softcap -> Argmax / Sync
-        self.dev.dispatch_fast(
-            pipes.rms_norm,
-            self.scratch.set_final_norm,
-            &norm_pc,
-            1,
-            1,
-            1,
-            ProfileStage::Norm,
-            true,
-        )?;
+        if self.layers.is_empty() {
+            self.dev.dispatch_fast(
+                pipes.rms_norm,
+                self.scratch.set_final_norm,
+                &norm_pc,
+                1,
+                1,
+                1,
+                ProfileStage::Norm,
+                true,
+            )?;
+        }
         self.record_lm_head_and_finish(pos + 1, greedy, true)
     }
 
@@ -1735,6 +1740,7 @@ impl VulkanFastRunner {
             let pos = start_pos + offset;
             let is_last_chunk = offset + m == tokens.len();
             let use_coopmat = use_coopmat_chunk && m >= 16;
+            let use_coopmat_q4k = self.dev.has_coopmat_q4k_gemm() && use_coopmat;
 
             self.dev.upload_u32(&tok_buf, chunk)?;
             self.dev.begin_batch(profile)?;
@@ -1773,17 +1779,19 @@ impl VulkanFastRunner {
             };
 
             for l in 0..self.layers.len() {
-                let set_an = self.dev.alloc_transient_descriptor_set(&[&xp, &self.layers[l].attn_norm, &xnp])?;
-                self.dev.dispatch(
-                    norm_h_pipe,
-                    set_an,
-                    &push_words(&[m as u32, h as u32, eps.to_bits(), 0.0f32.to_bits()]),
-                    m as u32,
-                    1,
-                    1,
-                    ProfileStage::Norm,
-                    true,
-                )?;
+                if l == 0 {
+                    let set_an = self.dev.alloc_transient_descriptor_set(&[&xp, &self.layers[l].attn_norm, &xnp])?;
+                    self.dev.dispatch(
+                        norm_h_pipe,
+                        set_an,
+                        &push_words(&[m as u32, h as u32, eps.to_bits(), 0.0f32.to_bits()]),
+                        m as u32,
+                        1,
+                        1,
+                        ProfileStage::Norm,
+                        true,
+                    )?;
+                }
 
                 let dispatch_cast_f16 = |dev: &mut VulkanFastDevice,
                                          in_f32: &FastBuf,
@@ -1805,12 +1813,26 @@ impl VulkanFastRunner {
                     )
                 };
 
+                let uses_deq_scratch = |w: &GpuLinear, has_f16_in: bool| -> bool {
+                    let use_cm = use_coopmat && has_f16_in && w.cols.is_multiple_of(8);
+                    match w.kind {
+                        WeightKind::Quant(QuantType::Q4_K)
+                            if use_cm && use_coopmat_q4k && w.cols.is_multiple_of(256) =>
+                        {
+                            false
+                        }
+                        WeightKind::Quant(_) => true,
+                        WeightKind::F16 | WeightKind::F32 => false,
+                    }
+                };
+
                 let dispatch_prefill_linear = |dev: &mut VulkanFastDevice,
                                                w: &GpuLinear,
                                                in_b: &FastBuf,
                                                in_f16: Option<&FastBuf>,
                                                out_b: &FastBuf,
-                                               stage: ProfileStage|
+                                               stage: ProfileStage,
+                                               barrier_before: bool|
                  -> Hc4jResult<()> {
                     let has_bias = u32::from(w.bias.is_some());
                     let use_cm = use_coopmat && in_f16.is_some() && w.cols.is_multiple_of(8);
@@ -1825,7 +1847,7 @@ impl VulkanFastRunner {
                                 (m as u32).div_ceil(64),
                                 1,
                                 stage,
-                                true,
+                                barrier_before,
                             )
                         }
                         WeightKind::F16 => {
@@ -1840,7 +1862,7 @@ impl VulkanFastRunner {
                                     (m as u32).div_ceil(64),
                                     1,
                                     stage,
-                                    true,
+                                    barrier_before,
                                 )
                             } else {
                                 let set = dev.alloc_linear_descriptor_set(in_b, &w.buf, w.bias.as_ref(), out_b, true)?;
@@ -1852,9 +1874,25 @@ impl VulkanFastRunner {
                                     (m as u32).div_ceil(32),
                                     1,
                                     stage,
-                                    true,
+                                    barrier_before,
                                 )
                             }
+                        }
+                        WeightKind::Quant(QuantType::Q4_K)
+                            if use_cm && use_coopmat_q4k && w.cols.is_multiple_of(256) =>
+                        {
+                            let a16 = in_f16.expect("in_f16");
+                            let set_mm = dev.alloc_linear_descriptor_set(a16, &w.buf, w.bias.as_ref(), out_b, true)?;
+                            dev.dispatch(
+                                pipe_names::COOPMAT_GEMM_Q4K,
+                                set_mm,
+                                &push_words(&[m as u32, w.cols as u32, w.rows as u32, has_bias]),
+                                (w.rows as u32).div_ceil(128),
+                                (m as u32).div_ceil(64),
+                                1,
+                                stage,
+                                barrier_before,
+                            )
                         }
                         WeightKind::Quant(qt) => {
                             let dq = deq_scratch.as_ref().expect("deq_scratch");
@@ -1867,7 +1905,7 @@ impl VulkanFastRunner {
                                 1,
                                 1,
                                 stage,
-                                true,
+                                barrier_before,
                             )?;
                             if use_cm {
                                 let a16 = in_f16.expect("in_f16");
@@ -1912,6 +1950,7 @@ impl VulkanFastRunner {
                         xnp_f16.as_ref(),
                         &qkvp,
                         ProfileStage::QkvProj,
+                        true,
                     )?;
                     let set_split = self.dev.alloc_transient_descriptor_set(&[&qkvp, &qp, &kp, &vp])?;
                     let total_qkv = m * (q_dim + 2 * kv_dim);
@@ -1929,9 +1968,14 @@ impl VulkanFastRunner {
                     let q_w = self.layers[l].q_proj.as_ref().expect("q");
                     let k_w = self.layers[l].k_proj.as_ref().expect("k");
                     let v_w = self.layers[l].v_proj.as_ref().expect("v");
-                    dispatch_prefill_linear(&mut self.dev, q_w, &xnp, xnp_f16.as_ref(), &qp, ProfileStage::QkvProj)?;
-                    dispatch_prefill_linear(&mut self.dev, k_w, &xnp, xnp_f16.as_ref(), &kp, ProfileStage::QkvProj)?;
-                    dispatch_prefill_linear(&mut self.dev, v_w, &xnp, xnp_f16.as_ref(), &vp, ProfileStage::QkvProj)?;
+                    let has_f16 = xnp_f16.is_some();
+                    let mut deq_busy = uses_deq_scratch(q_w, has_f16);
+                    dispatch_prefill_linear(&mut self.dev, q_w, &xnp, xnp_f16.as_ref(), &qp, ProfileStage::QkvProj, true)?;
+                    let k_bar = deq_busy && uses_deq_scratch(k_w, has_f16);
+                    deq_busy = deq_busy || uses_deq_scratch(k_w, has_f16);
+                    dispatch_prefill_linear(&mut self.dev, k_w, &xnp, xnp_f16.as_ref(), &kp, ProfileStage::QkvProj, k_bar)?;
+                    let v_bar = deq_busy && uses_deq_scratch(v_w, has_f16);
+                    dispatch_prefill_linear(&mut self.dev, v_w, &xnp, xnp_f16.as_ref(), &vp, ProfileStage::QkvProj, v_bar)?;
                 }
 
                 if let Some(ref qn) = self.layers[l].q_norm {
@@ -2080,6 +2124,7 @@ impl VulkanFastRunner {
                     attnp_f16.as_ref(),
                     &op,
                     ProfileStage::OProj,
+                    true,
                 )?;
                 if let Some(ref pa) = self.layers[l].post_attn_norm {
                     let s_pa = self.dev.alloc_transient_descriptor_set(&[&op, pa, &op])?;
@@ -2125,6 +2170,7 @@ impl VulkanFastRunner {
                         xnp_f16.as_ref(),
                         &gup,
                         ProfileStage::Mlp,
+                        true,
                     )?;
                     let s_act = self.dev.alloc_transient_descriptor_set(&[&gup, &actp])?;
                     self.dev.dispatch(
@@ -2140,8 +2186,10 @@ impl VulkanFastRunner {
                 } else {
                     let g_w = self.layers[l].gate_proj.as_ref().expect("g");
                     let u_w = self.layers[l].up_proj.as_ref().expect("u");
-                    dispatch_prefill_linear(&mut self.dev, g_w, &xnp, xnp_f16.as_ref(), &gp, ProfileStage::Mlp)?;
-                    dispatch_prefill_linear(&mut self.dev, u_w, &xnp, xnp_f16.as_ref(), &up, ProfileStage::Mlp)?;
+                    let has_f16 = xnp_f16.is_some();
+                    let u_bar = uses_deq_scratch(g_w, has_f16) && uses_deq_scratch(u_w, has_f16);
+                    dispatch_prefill_linear(&mut self.dev, g_w, &xnp, xnp_f16.as_ref(), &gp, ProfileStage::Mlp, true)?;
+                    dispatch_prefill_linear(&mut self.dev, u_w, &xnp, xnp_f16.as_ref(), &up, ProfileStage::Mlp, u_bar)?;
                     let s_act = self.dev.alloc_transient_descriptor_set(&[&gp, &up, &actp])?;
                     self.dev.dispatch(
                         pipe_names::GATED_SEP,
@@ -2166,6 +2214,7 @@ impl VulkanFastRunner {
                     actp_f16.as_ref(),
                     &downp,
                     ProfileStage::Mlp,
+                    true,
                 )?;
                 if let Some(ref pf) = self.layers[l].post_ffn_norm {
                     let s_pf = self.dev.alloc_transient_descriptor_set(&[&downp, pf, &downp])?;
@@ -2180,17 +2229,36 @@ impl VulkanFastRunner {
                         true,
                     )?;
                 }
-                let s_add = self.dev.alloc_transient_descriptor_set(&[&xp, &downp])?;
-                self.dev.dispatch(
-                    pipe_names::ADD_IN_PLACE,
-                    s_add,
-                    &push_words(&[(m * h) as u32]),
-                    ((m * h) as u32).div_ceil(256),
-                    1,
-                    1,
-                    ProfileStage::Norm,
-                    true,
-                )?;
+                if l + 1 < self.layers.len() {
+                    let s_rnn = self.dev.alloc_transient_descriptor_set(&[
+                        &xp,
+                        &downp,
+                        &self.layers[l + 1].attn_norm,
+                        &xnp,
+                    ])?;
+                    self.dev.dispatch(
+                        res_norm_h_pipe,
+                        s_rnn,
+                        &push_words(&[m as u32, h as u32, eps.to_bits(), 0.0f32.to_bits()]),
+                        m as u32,
+                        1,
+                        1,
+                        ProfileStage::Norm,
+                        true,
+                    )?;
+                } else {
+                    let s_add = self.dev.alloc_transient_descriptor_set(&[&xp, &downp])?;
+                    self.dev.dispatch(
+                        pipe_names::ADD_IN_PLACE,
+                        s_add,
+                        &push_words(&[(m * h) as u32]),
+                        ((m * h) as u32).div_ceil(256),
+                        1,
+                        1,
+                        ProfileStage::Norm,
+                        true,
+                    )?;
+                }
             }
 
             if is_last_chunk {
