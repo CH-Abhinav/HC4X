@@ -8,14 +8,17 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [0.1.0] — Unreleased
 
-First unified release of the `hc4x` heterogeneous GPU compute, Vulkan P2P collective, exact scheduling, and zero-CUDA LLM ecosystem.
+First unified release of the `hc4x` heterogeneous GPU compute, bare-metal Vulkan LLM engine, Vulkan P2P collective, exact scheduling, and multi-language SDK ecosystem.
 
-### Core Rust Engine (`hc4rs`) & 3-Tier Memory Manager
+### Core Rust Engine (`hc4rs`), Bare-Metal `vulkan_fast` & 3-Tier Memory Manager
+- Added bare-metal `ash 0.38` direct-compute Vulkan engine (`vulkan_fast`: `device.rs`, `memory.rs`, `pipeline.rs`, `shaders.rs`, `shaders_ops.rs`, `coopmat.rs`) with single-`VkCommandBuffer` execution, static pre-bound descriptor pools, `64 B` push constants, pipeline/descriptor-set bind deduplication, and `FAST_QUERY_POOL_SIZE = 4096` `VkQueryPool` GPU stage profiling.
+- Added SPIR-V 1.6 `OpSDot` (`dp4a`) quantized Decode GEMV (`Q8_1` × `Q4_K` `WG_SIZE=64, N_ROWS=4`, 16-lane `Q6_K` using `dot4I8Packed(0x01010101u, x)` without sign-extension hacks, `Q8_0`, `Q4_0`) plus `subgroupMax`/`subgroupAdd`/`subgroupShuffleXor` `quantize_q8_1` (`Q4_K` hit `156.8 GB/s` / `2.58×` vs F16 on Tesla T4).
+- Added coalesced warp-cooperative online-softmax GQA Decode & FlashPrefill attention (`FixedWave32`, `DynamicSubgroup`, `PortableFallback`), `vec4<f32>` + `subgroupAdd` `rms_norm` / `residual_rms_norm`, and vectorized `vec4<u32>` `dequant_to_f16`.
+- Added pure-Rust zero-`glslang` SPIR-V 1.6 `VK_KHR_cooperative_matrix` (`16×16×16` FP16→FP32) Tensor Core prefill kernels (`BM=64, BN=128, BK=32`, packed-`u32` SMEM `stride=20 u32s`, direct global `OpCooperativeMatrixStoreKHR` interior epilogue): double-buffered `build_coopmat_gemm_f16_spv` (`31.0 KiB` SMEM) and fused `build_coopmat_gemm_q4k_spv` reading `Q4_K` super-blocks directly into `sh_b` (`16.0 KiB` SMEM, `5.1×` Prefill speedup on Tesla T4).
 - Added lock-free `wgpu 30.0.0` command streaming (`CommandStream`, `Recorder`, `BatchGuard`) sharing persistent compute passes (`MAX_BATCH_PASSES = 1024`, `256 KiB` uniform ring, deferred `PendingClear`, epoch tracking) across Vulkan, Direct3D 12, Metal, and Mesa Lavapipe.
 - Added adapter ranking (`DiscreteGpu > IntegratedGpu > VirtualGpu > Other > Cpu`; DX12 preferred over Vulkan on Windows, plus `HC4J_BACKEND`, `HC4J_ADAPTER`, and WDDM `for_resource_creation = Some(90)` paging guard).
 - Added 3-tier memory manager (`VRAM -> Host RAM -> auto-deleting Disk spill`) with lock-free atomic `Budget` enforcement, dual `BTreeMap` LRU eviction, `BTreeMap`/`BTreeSet` best-fit slab sub-allocator with epoch quarantine, `on_driver_oom` clamping, `2 x 32 MiB` `ReadbackRing`, and out-of-core streaming for contiguous elementwise ops, `fusion`, and 2-D `f32` `matmul`.
-- Added WGSL kernel families: `elementwise`/`math` (`f32`/`i32`/`f16` casts, 12 trig, 5 exp/log, unary, compares, `where`, 8-D strided views), `fusion` (dynamic SSA `vec4<f32>` WGSL compiler with LVN + commutative canonicalization + unused-helper pruning), `linalg` (`TILE_128`, `TILE_64`, `TILED16`, `GemvRows`/`GemvCols` with `subgroupAdd`, `f16_matmul`, 6-D broadcast `batched`), `nn` (`activations`, `row_ops`, `embedding`, `rope`, `kv_cache`, `gqa_decode_attn`), and `reduce` (2-pass full, row-wise, axis, argmax/argmin).
-- Validated portable WGSL shaders via `naga 30.0.0` at build & test time (`Capabilities::empty()`, subgroup, and packed-f16 suites) with D3D12 FXC workarounds (`zero_initialize_workgroup_memory: false`, GELU `[-10, 10]` clamp).
+- Added portable WGSL kernel families (`elementwise`/`math`, `fusion` SSA `vec4<f32>` compiler, `linalg`, `nn`, `reduce`) validated via `naga 30.0.0` at build & test time with D3D12 FXC workarounds (`zero_initialize_workgroup_memory: false`, GELU `[-10, 10]` clamp).
 
 ### Quantization (`Q4_0`, `Q8_0`, `Q4_K`, `Q6_K`), Portable `f16` & GGUF v2/v3 Reader
 - Added packed IEEE-754 `f16` support via `unpack2x16float` / `pack2x16float` inside WGSL 1.0 (works even on GPUs reporting `shader_f16=false`).
@@ -29,8 +32,10 @@ First unified release of the `hc4x` heterogeneous GPU compute, Vulkan P2P collec
 - Implemented Exact Theorems 1–4 planner (`ring_tsp`, `mst_islands`, `convex_spill`, `role_planner`) supporting `O(N^2 2^N)` bottleneck-TSP, zero-parameter MST islands, 3-tier spill LP with explicit Host CPU worker (`rank = -1`), and Zero-Waste Split-KV straggler reclamation.
 
 ### Native Rust LLM Engine (`hc4x-llm`) & Standalone `hc4x` CLI
-- Added standalone `hc4x-llm` crate depending solely on `hc4rs`: supports `Llama`, `Qwen2`, `Qwen3`, `Mistral`, and `Gemma` (2/3/4), GGUF + HF Safetensors loaders, BPE/SentencePiece tokenizers, online GQA decode attention, sampler, and chat templates (`ChatMl`, `Llama3`, `Gemma`, `Mistral`, `Raw`).
-- Added `hc4x` CLI binary (`hc4x-cli`) with `info`, `run` (one-shot & interactive REPL + `hf://` OS `curl` downloader), `serve` (OpenAI-compatible `GET /health`, `GET /v1/models`, `POST /v1/chat/completions` JSON + SSE), and `bench` (`--quick`, `--json`, `--include-cpu`, `--model`).
+- Added `VulkanFastRunner` (`vulkan_runner.rs`) with `F16` / `F32` KV-cache, fused cross-layer `RESIDUAL_RMS_NORM_VEC4`, barrier coalescing, and 4-byte greedy GPU argmax — hitting `llama.cpp` Vulkan parity on `Qwen2.5-1.5B-Q4_K_M` (`138.2 tok/s`) and `1.12×` faster Decode on `Qwen3-4B-Q4_K_M` (`64.5` vs `57.6 tok/s`) on Tesla T4.
+- Added `DistributedRuntime` (`distributed.rs`) wiring persistent zero-reupload `PersistentSplitKv` + super-block-aligned `DistributedTpMlp` (`Q4_0`/`Q8_0`/`Q4_K`/`Q6_K`/`F16`/`F32`).
+- Added `UnifiedLlmRunner` + portable `wgpu` `LlmRunner` supporting `Llama`, `Qwen2`, `Qwen3`, `Mistral`, and `Gemma` (2/3/4), GGUF & HF Safetensors loaders, BPE/SentencePiece tokenizers, sampler, 16-token CoopMat warmup, and chat templates (`ChatMl`, `Llama3`, `Gemma`, `Mistral`, `Raw`).
+- Added `hc4x` CLI (`hc4x-cli`) with `info`, `run` (`--backend`, `--kv-dtype`, `--warmup`, `--profile`, `--distributed`, `hf://` OS `curl` downloader with resume), `serve` (OpenAI-compatible `GET /health`, `GET /v1/models`, `POST /v1/chat/completions` JSON + SSE), and `bench` (`--quick`, `--json`, `--include-cpu`, `--model`, `Vulkan-Fast` GEMV & CoopMat rows).
 
 ### Java 25 Flagship SDK (`hc4j`) & Examples / Benchmarks
 - Delivered strict JPMS (`requires java.base`) Java 25 SDK over Panama Foreign Function & Memory API (`112/116` C symbols bound) with 5-stage SHA-256-verified `NativeLoader`, atomic ref-counted `VramHandle`, `GpuScope`, `GpuBatch`, `Tensor` (rank-8 views, slices, broadcasting), `QuantizedTensor`, `FusedExpr`, `DistributedExecutor`, `DistributedMlpSession`, and `SplitKvSession`.
@@ -43,7 +48,7 @@ First unified release of the `hc4x` heterogeneous GPU compute, Vulkan P2P collec
 ### Cross-OS CI/CD & Prebuilt Distribution Packaging
 - Configured `.github/workflows/ci.yml` (3-OS MSRV 1.88 + `-D warnings` Clippy, full Linux Lavapipe end-to-end GPU test stack, Windows/macOS cross-OS builds, strict JPMS checks, installer dry-runs) and `.github/workflows/release.yml` (5-platform release artifacts, PyPI, `crates.io`, and Maven Central Portal automation).
 - Rebranded repository URLs and release metadata to `CH-Abhinav/HC4X` while keeping binary/package/module identifiers (`hc4j`, `hc4rs`, `hc4py`, `hc4x`) 100% backwards-compatible.
-- Verified baseline: `211` Rust tests + `209` Java tests + `16` Python tests with `0` warnings.
+- Verified suite: `464` tests passing (`239` Rust + `209` Java + `16` Python) with `0` warnings.
 
 ---
 

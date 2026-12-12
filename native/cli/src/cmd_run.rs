@@ -146,6 +146,7 @@ pub fn execute_run(args: &RunArgs) -> Result<(), String> {
 
     if args.warmup {
         let _ = runner.warmup(bos_fallback);
+        runner.reset_kv_cache();
     }
 
     if let Some(ref prompt_text) = args.prompt {

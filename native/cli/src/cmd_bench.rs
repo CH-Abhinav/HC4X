@@ -492,6 +492,7 @@ pub fn run_bench(args: &BenchArgs) -> Result<BenchReport, String> {
                 .map_err(|e| format!("failed to load benchmark model {}: {e:?}", resolved.display()))?;
         let bos = runner.config().bos_token_id.or(tokenizer.bos_token_id).unwrap_or(1);
         let _ = runner.warmup(bos);
+        runner.reset_kv_cache();
 
         let prompt = vec![bos; 16];
         let cfg = GenerationConfig {

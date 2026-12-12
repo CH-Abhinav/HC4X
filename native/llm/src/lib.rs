@@ -181,25 +181,37 @@ impl UnifiedLlmRunner {
         }
     }
 
+    /// Warms up compute pipelines (including `m >= 16` CoopMat Prefill kernels) and GPU P0 boost
+    /// clocks via 2 short 16-token Prefill passes + 2 Decode tokens, then resets KV cache state.
     pub fn warmup(&mut self, bos_token: u32) -> Hc4jResult<()> {
         let warm_len = 16.min(self.max_seq_len()).max(1);
+        let warm_prompt = vec![bos_token; warm_len];
+        let decode_steps = 2.min(self.max_seq_len());
         match self {
             #[cfg(any(target_os = "windows", target_os = "linux"))]
             Self::VulkanFast(r) => {
                 if warm_len > 1 {
-                    let _ = r.prefill_last(&vec![bos_token; warm_len], 0, true, false)?;
-                    r.reset_kv_cache();
+                    for _ in 0..2 {
+                        let _ = r.prefill_last(&warm_prompt, 0, true, false)?;
+                        r.reset_kv_cache();
+                    }
                 }
-                let _ = r.decode_step(bos_token, 0, true, false)?;
+                for pos in 0..decode_steps {
+                    let _ = r.decode_step(bos_token, pos, true, false)?;
+                }
                 r.reset_kv_cache();
                 Ok(())
             }
             Self::Wgpu(r) => {
                 if warm_len > 1 {
-                    let _ = r.forward_prefill_last(&vec![bos_token; warm_len], 0);
-                    r.reset_kv_cache();
+                    for _ in 0..2 {
+                        let _ = r.forward_prefill_last(&warm_prompt, 0);
+                        r.reset_kv_cache();
+                    }
                 }
-                let _ = r.forward_token(bos_token, 0);
+                for pos in 0..decode_steps {
+                    let _ = r.forward_token(bos_token, pos);
+                }
                 r.reset_kv_cache();
                 r.engine().synchronize()
             }
