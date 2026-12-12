@@ -2,22 +2,24 @@
 //! `VK_KHR_cooperative_matrix` (`M=16, N=16, K=16, A=F16, B=F16, C=F32, Result=F32`).
 //!
 //! Computes `C[M, N] = A_f16[M, K] * B_f16[N, K]^T (+ Bias[N])` with:
-//! - Workgroup tile `BM = 64, BN = 64, BK = 32` (`4` subgroups = `128` threads, `2x2` warp grid)
-//! - Each subgroup accumulates a `32 x 32` output tile across `2 x 2` cooperative-matrix
+//! - Workgroup tile `BM = 64, BN = 128, BK = 32` (`4` subgroups = `128` threads, `2x2` warp grid)
+//! - Each subgroup accumulates a `32 x 64` output tile across `2 x 4` cooperative-matrix
 //!   `16x16` fragments (`OpCooperativeMatrixMulAddKHR`)
-//! - Bank-conflict-free shared tiles `sh_a[64 * 40]` (`f16`) & `sh_b[64 * 40]` (`f16`)
-//! - Safe bounds-checked shared-memory staging epilogue `sh_c[64 * 64]` (`f32`) so ragged
-//!   shapes (`M % 64 != 0` or `N % 64 != 0`) never read or write out of global bounds.
+//! - 128-bit vectorized global-to-shared loads (`vec4<u32>` = 8 `f16`s per load) into
+//!   bank-conflict-free shared tiles `sh_a[64 * 40]` (`f16`) & `sh_b[128 * 40]` (`f16`)
+//! - Direct fast global `OpCooperativeMatrixStoreKHR` epilogue when the full `64x128` tile
+//!   is in bounds with `has_bias == 0` and `N % 4 == 0`, falling back to compact per-warp
+//!   `sh_c[4 * 256]` staging for ragged edge tiles or bias addition.
 //!
 //! Bindings (descriptor set 0, matching `VulkanFastPipelines` arity `4`):
-//! - `0`: `A_f16` (readonly `StorageBuffer` `f16[]`, row-major `[M, K]`)
-//! - `1`: `B_f16` (readonly `StorageBuffer` `f16[]`, row-major `[N, K]`, i.e. transposed)
+//! - `0`: `A_f16` (readonly `StorageBuffer` `vec4<u32>[]`, row-major `[M, K]`, `K % 8 == 0`)
+//! - `1`: `B_f16` (readonly `StorageBuffer` `vec4<u32>[]`, row-major `[N, K]`, `K % 8 == 0`)
 //! - `2`: `Bias` (readonly `StorageBuffer` `f32[]`, length `N` or dummy `16B`)
 //! - `3`: `Out` (read-write `StorageBuffer` `f32[]`, row-major `[M, N]`)
 //!
 //! Push constants (16 bytes): `{ m: u32, k: u32, n: u32, has_bias: u32 }`.
 //!
-//! Dispatch: `(ceil(N / 64), ceil(M / 64), 1)`.
+//! Dispatch: `(ceil(N / 128), ceil(M / 64), 1)`.
 
 const SPIRV_MAGIC: u32 = 0x0723_0203;
 const SPIRV_VERSION_1_6: u32 = 0x0001_0600;
@@ -88,12 +90,15 @@ const OP_ACCESS_CHAIN: u16 = 65;
 const OP_DECORATE: u16 = 71;
 const OP_MEMBER_DECORATE: u16 = 72;
 const OP_COMPOSITE_EXTRACT: u16 = 81;
+const OP_BITCAST: u16 = 124;
 const OP_IADD: u16 = 128;
 const OP_FADD: u16 = 129;
 const OP_IMUL: u16 = 132;
 const OP_LOGICAL_AND: u16 = 167;
+const OP_IEQUAL: u16 = 170;
 const OP_INOT_EQUAL: u16 = 171;
 const OP_ULESS_THAN: u16 = 176;
+const OP_ULESS_THAN_EQUAL: u16 = 177;
 const OP_SHIFT_RIGHT_LOGICAL: u16 = 194;
 const OP_SHL: u16 = 196;
 const OP_BITWISE_AND: u32 = 199;
@@ -296,8 +301,12 @@ pub fn build_coopmat_gemm_f16_spv() -> Vec<u32> {
     SpvBuilder::emit(&mut b.types_consts, OP_TYPE_FLOAT, &[ty_f16, 16]);
     let ty_f32 = b.id();
     SpvBuilder::emit(&mut b.types_consts, OP_TYPE_FLOAT, &[ty_f32, 32]);
+    let ty_v2f16 = b.id();
+    SpvBuilder::emit(&mut b.types_consts, OP_TYPE_VECTOR, &[ty_v2f16, ty_f16, 2]);
     let ty_v3u32 = b.id();
     SpvBuilder::emit(&mut b.types_consts, OP_TYPE_VECTOR, &[ty_v3u32, ty_u32, 3]);
+    let ty_v4u32 = b.id();
+    SpvBuilder::emit(&mut b.types_consts, OP_TYPE_VECTOR, &[ty_v4u32, ty_u32, 4]);
     let ty_fn = b.id();
     SpvBuilder::emit(&mut b.types_consts, OP_TYPE_FUNCTION, &[ty_fn, ty_void]);
 
@@ -306,17 +315,21 @@ pub fn build_coopmat_gemm_f16_spv() -> Vec<u32> {
     let c1 = b.const_u32(ty_u32, 1);
     let c2 = b.const_u32(ty_u32, 2);
     let c3 = b.const_u32(ty_u32, 3);
+    let c4 = b.const_u32(ty_u32, 4);
     let c5 = b.const_u32(ty_u32, 5);
-    let c6 = b.const_u32(ty_u32, 6);
+    let c8 = b.const_u32(ty_u32, 8);
+    let c15 = b.const_u32(ty_u32, 15);
     let c16 = b.const_u32(ty_u32, 16);
     let c31 = b.const_u32(ty_u32, 31);
     let c32 = b.const_u32(ty_u32, 32);
     let c40 = b.const_u32(ty_u32, 40);
-    let c63 = b.const_u32(ty_u32, 63);
+    let c48 = b.const_u32(ty_u32, 48);
     let c64 = b.const_u32(ty_u32, 64);
     let c128 = b.const_u32(ty_u32, 128);
+    let c256 = b.const_u32(ty_u32, 256);
     let c_sha_len = b.const_u32(ty_u32, 64 * 40);
-    let c_shc_len = b.const_u32(ty_u32, 64 * 64);
+    let c_shb_len = b.const_u32(ty_u32, 128 * 40);
+    let c_shc_len = b.const_u32(ty_u32, 4 * 256);
 
     let c_scope_wg = b.const_u32(ty_u32, COOP_SCOPE_WORKGROUP);
     let c_scope_sg = b.const_u32(ty_u32, COOP_SCOPE_SUBGROUP);
@@ -327,7 +340,7 @@ pub fn build_coopmat_gemm_f16_spv() -> Vec<u32> {
     let c_use_b = b.const_u32(ty_u32, COOP_USE_MATRIX_B);
     let c_use_c = b.const_u32(ty_u32, COOP_USE_ACCUMULATOR);
 
-    let c_f16_zero = b.const_zero(ty_f16);
+    let c_v4u32_zero = b.const_zero(ty_v4u32);
 
     // Cooperative Matrix types (16x16x16, Subgroup scope)
     let ty_mat_a = b.id();
@@ -351,14 +364,14 @@ pub fn build_coopmat_gemm_f16_spv() -> Vec<u32> {
     let c_mat_c_zero = b.const_zero(ty_mat_c);
 
     // Storage Buffer & PushConstant Struct Types
-    let ty_rta_f16 = b.id();
-    SpvBuilder::emit(&mut b.types_consts, OP_TYPE_RUNTIME_ARRAY, &[ty_rta_f16, ty_f16]);
-    b.dec(ty_rta_f16, DEC_ARRAY_STRIDE, &[2]);
+    let ty_rta_v4u32 = b.id();
+    SpvBuilder::emit(&mut b.types_consts, OP_TYPE_RUNTIME_ARRAY, &[ty_rta_v4u32, ty_v4u32]);
+    b.dec(ty_rta_v4u32, DEC_ARRAY_STRIDE, &[16]);
 
-    let ty_buf_f16 = b.id();
-    SpvBuilder::emit(&mut b.types_consts, OP_TYPE_STRUCT, &[ty_buf_f16, ty_rta_f16]);
-    b.dec(ty_buf_f16, DEC_BLOCK, &[]);
-    b.member_dec(ty_buf_f16, 0, DEC_OFFSET, &[0]);
+    let ty_buf_v4u32 = b.id();
+    SpvBuilder::emit(&mut b.types_consts, OP_TYPE_STRUCT, &[ty_buf_v4u32, ty_rta_v4u32]);
+    b.dec(ty_buf_v4u32, DEC_BLOCK, &[]);
+    b.member_dec(ty_buf_v4u32, 0, DEC_OFFSET, &[0]);
 
     let ty_rta_f32 = b.id();
     SpvBuilder::emit(&mut b.types_consts, OP_TYPE_RUNTIME_ARRAY, &[ty_rta_f32, ty_f32]);
@@ -382,24 +395,28 @@ pub fn build_coopmat_gemm_f16_spv() -> Vec<u32> {
     b.member_dec(ty_pc_struct, 3, DEC_OFFSET, &[12]);
 
     // Shared memory arrays (NO ArrayStride allowed on Workgroup storage)
-    let ty_arr_sh_f16 = b.id();
-    SpvBuilder::emit(&mut b.types_consts, OP_TYPE_ARRAY, &[ty_arr_sh_f16, ty_f16, c_sha_len]);
-    let ty_arr_sh_f32 = b.id();
-    SpvBuilder::emit(&mut b.types_consts, OP_TYPE_ARRAY, &[ty_arr_sh_f32, ty_f32, c_shc_len]);
+    let ty_arr_sha = b.id();
+    SpvBuilder::emit(&mut b.types_consts, OP_TYPE_ARRAY, &[ty_arr_sha, ty_f16, c_sha_len]);
+    let ty_arr_shb = b.id();
+    SpvBuilder::emit(&mut b.types_consts, OP_TYPE_ARRAY, &[ty_arr_shb, ty_f16, c_shb_len]);
+    let ty_arr_shc = b.id();
+    SpvBuilder::emit(&mut b.types_consts, OP_TYPE_ARRAY, &[ty_arr_shc, ty_f32, c_shc_len]);
 
     // Pointer Types
     let ptr_in_v3u32 = b.ptr_ty(SC_INPUT, ty_v3u32);
     let ptr_pc_struct = b.ptr_ty(SC_PUSH_CONSTANT, ty_pc_struct);
     let ptr_pc_u32 = b.ptr_ty(SC_PUSH_CONSTANT, ty_u32);
-    let ptr_sb_buf_f16 = b.ptr_ty(SC_STORAGE_BUFFER, ty_buf_f16);
-    let ptr_sb_f16 = b.ptr_ty(SC_STORAGE_BUFFER, ty_f16);
+    let ptr_sb_buf_v4u32 = b.ptr_ty(SC_STORAGE_BUFFER, ty_buf_v4u32);
+    let ptr_sb_v4u32 = b.ptr_ty(SC_STORAGE_BUFFER, ty_v4u32);
     let ptr_sb_buf_f32 = b.ptr_ty(SC_STORAGE_BUFFER, ty_buf_f32);
     let ptr_sb_f32 = b.ptr_ty(SC_STORAGE_BUFFER, ty_f32);
-    let ptr_wg_arr_f16 = b.ptr_ty(SC_WORKGROUP, ty_arr_sh_f16);
+    let ptr_wg_arr_sha = b.ptr_ty(SC_WORKGROUP, ty_arr_sha);
+    let ptr_wg_arr_shb = b.ptr_ty(SC_WORKGROUP, ty_arr_shb);
     let ptr_wg_f16 = b.ptr_ty(SC_WORKGROUP, ty_f16);
-    let ptr_wg_arr_f32 = b.ptr_ty(SC_WORKGROUP, ty_arr_sh_f32);
+    let ptr_wg_arr_shc = b.ptr_ty(SC_WORKGROUP, ty_arr_shc);
     let ptr_wg_f32 = b.ptr_ty(SC_WORKGROUP, ty_f32);
     let ptr_fn_u32 = b.ptr_ty(SC_FUNCTION, ty_u32);
+    let ptr_fn_v4u32 = b.ptr_ty(SC_FUNCTION, ty_v4u32);
     let ptr_fn_mat_c = b.ptr_ty(SC_FUNCTION, ty_mat_c);
 
     // Module Variables
@@ -415,13 +432,13 @@ pub fn build_coopmat_gemm_f16_spv() -> Vec<u32> {
     SpvBuilder::emit(&mut b.types_consts, OP_VARIABLE, &[ptr_pc_struct, var_pc, SC_PUSH_CONSTANT]);
 
     let var_a = b.id();
-    SpvBuilder::emit(&mut b.types_consts, OP_VARIABLE, &[ptr_sb_buf_f16, var_a, SC_STORAGE_BUFFER]);
+    SpvBuilder::emit(&mut b.types_consts, OP_VARIABLE, &[ptr_sb_buf_v4u32, var_a, SC_STORAGE_BUFFER]);
     b.dec(var_a, DEC_DESCRIPTOR_SET, &[0]);
     b.dec(var_a, DEC_BINDING, &[0]);
     b.dec(var_a, DEC_NON_WRITABLE, &[]);
 
     let var_b = b.id();
-    SpvBuilder::emit(&mut b.types_consts, OP_VARIABLE, &[ptr_sb_buf_f16, var_b, SC_STORAGE_BUFFER]);
+    SpvBuilder::emit(&mut b.types_consts, OP_VARIABLE, &[ptr_sb_buf_v4u32, var_b, SC_STORAGE_BUFFER]);
     b.dec(var_b, DEC_DESCRIPTOR_SET, &[0]);
     b.dec(var_b, DEC_BINDING, &[1]);
     b.dec(var_b, DEC_NON_WRITABLE, &[]);
@@ -438,11 +455,11 @@ pub fn build_coopmat_gemm_f16_spv() -> Vec<u32> {
     b.dec(var_out, DEC_BINDING, &[3]);
 
     let var_sha = b.id();
-    SpvBuilder::emit(&mut b.types_consts, OP_VARIABLE, &[ptr_wg_arr_f16, var_sha, SC_WORKGROUP]);
+    SpvBuilder::emit(&mut b.types_consts, OP_VARIABLE, &[ptr_wg_arr_sha, var_sha, SC_WORKGROUP]);
     let var_shb = b.id();
-    SpvBuilder::emit(&mut b.types_consts, OP_VARIABLE, &[ptr_wg_arr_f16, var_shb, SC_WORKGROUP]);
+    SpvBuilder::emit(&mut b.types_consts, OP_VARIABLE, &[ptr_wg_arr_shb, var_shb, SC_WORKGROUP]);
     let var_shc = b.id();
-    SpvBuilder::emit(&mut b.types_consts, OP_VARIABLE, &[ptr_wg_arr_f32, var_shc, SC_WORKGROUP]);
+    SpvBuilder::emit(&mut b.types_consts, OP_VARIABLE, &[ptr_wg_arr_shc, var_shc, SC_WORKGROUP]);
 
     // Entry point & execution mode
     let fn_main = b.id();
@@ -472,18 +489,28 @@ pub fn build_coopmat_gemm_f16_spv() -> Vec<u32> {
 
     // All Function variables first in entry block
     let fv_k0 = b.fn_var(ptr_fn_u32);
-    let fv_i = b.fn_var(ptr_fn_u32);
     let fv_e = b.fn_var(ptr_fn_u32);
-    let fv_acc00 = b.fn_var(ptr_fn_mat_c);
-    let fv_acc01 = b.fn_var(ptr_fn_mat_c);
-    let fv_acc10 = b.fn_var(ptr_fn_mat_c);
-    let fv_acc11 = b.fn_var(ptr_fn_mat_c);
+    let fv_v4 = b.fn_var(ptr_fn_v4u32);
+    let fv_acc: [[u32; 4]; 2] = [
+        [
+            b.fn_var(ptr_fn_mat_c),
+            b.fn_var(ptr_fn_mat_c),
+            b.fn_var(ptr_fn_mat_c),
+            b.fn_var(ptr_fn_mat_c),
+        ],
+        [
+            b.fn_var(ptr_fn_mat_c),
+            b.fn_var(ptr_fn_mat_c),
+            b.fn_var(ptr_fn_mat_c),
+            b.fn_var(ptr_fn_mat_c),
+        ],
+    ];
 
-    // Initialize accumulators
-    b.store(fv_acc00, c_mat_c_zero);
-    b.store(fv_acc01, c_mat_c_zero);
-    b.store(fv_acc10, c_mat_c_zero);
-    b.store(fv_acc11, c_mat_c_zero);
+    for row_accs in &fv_acc {
+        for &fv in row_accs {
+            b.store(fv, c_mat_c_zero);
+        }
+    }
     b.store(fv_k0, c0);
 
     // Load push constants
@@ -496,8 +523,9 @@ pub fn build_coopmat_gemm_f16_spv() -> Vec<u32> {
     let pc_hb_p = b.access1(ptr_pc_u32, var_pc, c3);
     let pc_hb = b.load(ty_u32, pc_hb_p);
     let has_bias_b = b.op2(OP_INOT_EQUAL, ty_bool, pc_hb, c0);
+    let k_v4 = b.op2(OP_SHIFT_RIGHT_LOGICAL, ty_u32, pc_k, c3);
 
-    // Builtins & thread / warp geometry
+    // Builtins & thread / warp geometry (BM = 64, BN = 128, BK = 32; 4 warps = 2x2)
     let lid_v = b.load(ty_v3u32, var_lid);
     let wid_v = b.load(ty_v3u32, var_wid);
     let tid = b.id();
@@ -508,28 +536,48 @@ pub fn build_coopmat_gemm_f16_spv() -> Vec<u32> {
     SpvBuilder::emit(&mut b.func, OP_COMPOSITE_EXTRACT, &[ty_u32, wid_y, wid_v, 1]);
 
     let m_base = b.op2(OP_IMUL, ty_u32, wid_y, c64);
-    let n_base = b.op2(OP_IMUL, ty_u32, wid_x, c64);
+    let n_base = b.op2(OP_IMUL, ty_u32, wid_x, c128);
 
     let warp_id = b.op2(OP_SHIFT_RIGHT_LOGICAL, ty_u32, tid, c5);
+    let lane = b.op2(OP_BITWISE_AND as u16, ty_u32, tid, c31);
     let warp_m = b.op2(OP_SHIFT_RIGHT_LOGICAL, ty_u32, warp_id, c1); // 0..1
     let warp_n = b.op2(OP_BITWISE_AND as u16, ty_u32, warp_id, c1); // 0..1
-    let wm_32 = b.op2(OP_IMUL, ty_u32, warp_m, c32);
-    let wn_32 = b.op2(OP_IMUL, ty_u32, warp_n, c32);
-    let wm_row0 = wm_32;
-    let wm_row1 = b.op2(OP_IADD, ty_u32, wm_32, c16);
-    let wn_col0 = wn_32;
-    let wn_col1 = b.op2(OP_IADD, ty_u32, wn_32, c16);
+    let wm_base = b.op2(OP_IMUL, ty_u32, warp_m, c32);
+    let wn_base = b.op2(OP_IMUL, ty_u32, warp_n, c64);
 
-    // Precompute shared base indices (kk=0 and kk=16)
-    let wm0_40 = b.op2(OP_IMUL, ty_u32, wm_row0, c40);
-    let wm1_40 = b.op2(OP_IMUL, ty_u32, wm_row1, c40);
-    let wn0_40 = b.op2(OP_IMUL, ty_u32, wn_col0, c40);
-    let wn1_40 = b.op2(OP_IMUL, ty_u32, wn_col1, c40);
+    let wm_rows = [wm_base, b.op2(OP_IADD, ty_u32, wm_base, c16)];
+    let wn_cols = [
+        wn_base,
+        b.op2(OP_IADD, ty_u32, wn_base, c16),
+        b.op2(OP_IADD, ty_u32, wn_base, c32),
+        b.op2(OP_IADD, ty_u32, wn_base, c48),
+    ];
 
-    let wm0_40_k16 = b.op2(OP_IADD, ty_u32, wm0_40, c16);
-    let wm1_40_k16 = b.op2(OP_IADD, ty_u32, wm1_40, c16);
-    let wn0_40_k16 = b.op2(OP_IADD, ty_u32, wn0_40, c16);
-    let wn1_40_k16 = b.op2(OP_IADD, ty_u32, wn1_40, c16);
+    let wm_40_k0 = [
+        b.op2(OP_IMUL, ty_u32, wm_rows[0], c40),
+        b.op2(OP_IMUL, ty_u32, wm_rows[1], c40),
+    ];
+    let wm_40_k16 = [
+        b.op2(OP_IADD, ty_u32, wm_40_k0[0], c16),
+        b.op2(OP_IADD, ty_u32, wm_40_k0[1], c16),
+    ];
+    let wn_40_k0 = [
+        b.op2(OP_IMUL, ty_u32, wn_cols[0], c40),
+        b.op2(OP_IMUL, ty_u32, wn_cols[1], c40),
+        b.op2(OP_IMUL, ty_u32, wn_cols[2], c40),
+        b.op2(OP_IMUL, ty_u32, wn_cols[3], c40),
+    ];
+    let wn_40_k16 = [
+        b.op2(OP_IADD, ty_u32, wn_40_k0[0], c16),
+        b.op2(OP_IADD, ty_u32, wn_40_k0[1], c16),
+        b.op2(OP_IADD, ty_u32, wn_40_k0[2], c16),
+        b.op2(OP_IADD, ty_u32, wn_40_k0[3], c16),
+    ];
+
+    // Precompute thread's vec4<u32> coordinates inside BK=32 tile (4 vec4s/row -> 32 rows per 128 threads)
+    let r_base = b.op2(OP_SHIFT_RIGHT_LOGICAL, ty_u32, tid, c2); // 0..31
+    let col_v4 = b.op2(OP_BITWISE_AND as u16, ty_u32, tid, c3); // 0..3
+    let c8_f16 = b.op2(OP_SHL, ty_u32, col_v4, c3); // 0, 8, 16, 24
 
     // K0 Outer Loop: for (k0 = 0; k0 < pc_k; k0 += 32)
     let lbl_k_hdr = b.id();
@@ -545,135 +593,111 @@ pub fn build_coopmat_gemm_f16_spv() -> Vec<u32> {
     b.br_cond(k_cond, lbl_k_body, lbl_k_merge);
 
     b.label(lbl_k_body);
-    b.store(fv_i, c0);
+    let k0_div8 = b.op2(OP_SHIFT_RIGHT_LOGICAL, ty_u32, k0, c3);
+    let gk8 = b.op2(OP_IADD, ty_u32, k0_div8, col_v4);
+    let gk_ok = b.op2(OP_ULESS_THAN, ty_bool, gk8, k_v4);
 
-    // Cooperative Load Loop: 16 iterations -> 128 * 16 = 2048 elements for sh_a & sh_b
-    let lbl_ld_hdr = b.id();
-    let lbl_ld_body = b.id();
-    let lbl_ld_cont = b.id();
-    let lbl_ld_merge = b.id();
-    b.br(lbl_ld_hdr);
+    // Helper: 128-bit coalesced global load (vec4<u32> = 8 f16s) -> shared memory unpack
+    let mut emit_load_chunk = |var_src: u32,
+                               base_coord: u32,
+                               limit_coord: u32,
+                               var_dst_sh: u32,
+                               row_step: u32| {
+        let r = if row_step == 0 {
+            r_base
+        } else {
+            let off_r = b.const_u32(ty_u32, row_step);
+            b.op2(OP_IADD, ty_u32, r_base, off_r)
+        };
+        let r_40 = b.op2(OP_IMUL, ty_u32, r, c40);
+        let sh_idx0 = b.op2(OP_IADD, ty_u32, r_40, c8_f16);
+        let g_coord = b.op2(OP_IADD, ty_u32, base_coord, r);
+        let g_ok = b.op2(OP_ULESS_THAN, ty_bool, g_coord, limit_coord);
+        let all_ok = b.op2(OP_LOGICAL_AND, ty_bool, g_ok, gk_ok);
 
-    b.label(lbl_ld_hdr);
-    let i_val = b.load(ty_u32, fv_i);
-    let ld_cond = b.op2(OP_ULESS_THAN, ty_bool, i_val, c16);
-    SpvBuilder::emit(&mut b.func, OP_LOOP_MERGE, &[lbl_ld_merge, lbl_ld_cont, 0]);
-    b.br_cond(ld_cond, lbl_ld_body, lbl_ld_merge);
+        let lbl_then = b.id();
+        let lbl_else = b.id();
+        let lbl_merge = b.id();
+        SpvBuilder::emit(&mut b.func, OP_SELECTION_MERGE, &[lbl_merge, 0]);
+        b.br_cond(all_ok, lbl_then, lbl_else);
 
-    b.label(lbl_ld_body);
-    let i_128 = b.op2(OP_IMUL, ty_u32, i_val, c128);
-    let idx = b.op2(OP_IADD, ty_u32, tid, i_128);
-    let r = b.op2(OP_SHIFT_RIGHT_LOGICAL, ty_u32, idx, c5);
-    let c = b.op2(OP_BITWISE_AND as u16, ty_u32, idx, c31);
-    let r_40 = b.op2(OP_IMUL, ty_u32, r, c40);
-    let sh_idx = b.op2(OP_IADD, ty_u32, r_40, c);
-    let gk = b.op2(OP_IADD, ty_u32, k0, c);
-    let gk_ok = b.op2(OP_ULESS_THAN, ty_bool, gk, pc_k);
+        b.label(lbl_then);
+        let row_v4_off = b.op2(OP_IMUL, ty_u32, g_coord, k_v4);
+        let v4_off = b.op2(OP_IADD, ty_u32, row_v4_off, gk8);
+        let src_p = b.access2(ptr_sb_v4u32, var_src, c0, v4_off);
+        let v4_val = b.load(ty_v4u32, src_p);
+        b.store(fv_v4, v4_val);
+        b.br(lbl_merge);
 
-    // Load A[m_base + r, k0 + c] into sh_a
-    let gm_ld = b.op2(OP_IADD, ty_u32, m_base, r);
-    let gm_ok = b.op2(OP_ULESS_THAN, ty_bool, gm_ld, pc_m);
-    let a_ok = b.op2(OP_LOGICAL_AND, ty_bool, gm_ok, gk_ok);
-    let lbl_a_then = b.id();
-    let lbl_a_else = b.id();
-    let lbl_a_merge = b.id();
-    SpvBuilder::emit(&mut b.func, OP_SELECTION_MERGE, &[lbl_a_merge, 0]);
-    b.br_cond(a_ok, lbl_a_then, lbl_a_else);
-    b.label(lbl_a_then);
-    let gm_k = b.op2(OP_IMUL, ty_u32, gm_ld, pc_k);
-    let a_off = b.op2(OP_IADD, ty_u32, gm_k, gk);
-    let a_p = b.access2(ptr_sb_f16, var_a, c0, a_off);
-    let a_v = b.load(ty_f16, a_p);
-    let sha_p0 = b.access1(ptr_wg_f16, var_sha, sh_idx);
-    b.store(sha_p0, a_v);
-    b.br(lbl_a_merge);
-    b.label(lbl_a_else);
-    let sha_p1 = b.access1(ptr_wg_f16, var_sha, sh_idx);
-    b.store(sha_p1, c_f16_zero);
-    b.br(lbl_a_merge);
-    b.label(lbl_a_merge);
+        b.label(lbl_else);
+        b.store(fv_v4, c_v4u32_zero);
+        b.br(lbl_merge);
 
-    // Load B[n_base + r, k0 + c] into sh_b
-    let gn_ld = b.op2(OP_IADD, ty_u32, n_base, r);
-    let gn_ok = b.op2(OP_ULESS_THAN, ty_bool, gn_ld, pc_n);
-    let b_ok = b.op2(OP_LOGICAL_AND, ty_bool, gn_ok, gk_ok);
-    let lbl_b_then = b.id();
-    let lbl_b_else = b.id();
-    let lbl_b_merge = b.id();
-    SpvBuilder::emit(&mut b.func, OP_SELECTION_MERGE, &[lbl_b_merge, 0]);
-    b.br_cond(b_ok, lbl_b_then, lbl_b_else);
-    b.label(lbl_b_then);
-    let gn_k = b.op2(OP_IMUL, ty_u32, gn_ld, pc_k);
-    let b_off = b.op2(OP_IADD, ty_u32, gn_k, gk);
-    let b_p = b.access2(ptr_sb_f16, var_b, c0, b_off);
-    let b_v = b.load(ty_f16, b_p);
-    let shb_p0 = b.access1(ptr_wg_f16, var_shb, sh_idx);
-    b.store(shb_p0, b_v);
-    b.br(lbl_b_merge);
-    b.label(lbl_b_else);
-    let shb_p1 = b.access1(ptr_wg_f16, var_shb, sh_idx);
-    b.store(shb_p1, c_f16_zero);
-    b.br(lbl_b_merge);
-    b.label(lbl_b_merge);
-    b.br(lbl_ld_cont);
+        b.label(lbl_merge);
+        let v4 = b.load(ty_v4u32, fv_v4);
+        for w in 0..4u32 {
+            let word = b.id();
+            SpvBuilder::emit(&mut b.func, OP_COMPOSITE_EXTRACT, &[ty_u32, word, v4, w]);
+            let pair = b.id();
+            SpvBuilder::emit(&mut b.func, OP_BITCAST, &[ty_v2f16, pair, word]);
+            let f0 = b.id();
+            SpvBuilder::emit(&mut b.func, OP_COMPOSITE_EXTRACT, &[ty_f16, f0, pair, 0]);
+            let f1 = b.id();
+            SpvBuilder::emit(&mut b.func, OP_COMPOSITE_EXTRACT, &[ty_f16, f1, pair, 1]);
 
-    b.label(lbl_ld_cont);
-    let i_next = b.op2(OP_IADD, ty_u32, i_val, c1);
-    b.store(fv_i, i_next);
-    b.br(lbl_ld_hdr);
+            let c_w0 = b.const_u32(ty_u32, w * 2);
+            let idx0 = b.op2(OP_IADD, ty_u32, sh_idx0, c_w0);
+            let p0 = b.access1(ptr_wg_f16, var_dst_sh, idx0);
+            b.store(p0, f0);
 
-    b.label(lbl_ld_merge);
+            let c_w1 = b.const_u32(ty_u32, w * 2 + 1);
+            let idx1 = b.op2(OP_IADD, ty_u32, sh_idx0, c_w1);
+            let p1 = b.access1(ptr_wg_f16, var_dst_sh, idx1);
+            b.store(p1, f1);
+        }
+    };
+
+    // Unrolled A (64x32 = 2x32 rows) and B (128x32 = 4x32 rows) 128-bit loads
+    for step in [0u32, 32u32] {
+        emit_load_chunk(var_a, m_base, pc_m, var_sha, step);
+    }
+    for step in [0u32, 32u32, 64u32, 96u32] {
+        emit_load_chunk(var_b, n_base, pc_n, var_shb, step);
+    }
+
     SpvBuilder::emit(&mut b.func, OP_CONTROL_BARRIER, &[c_scope_wg, c_scope_wg, c_mem_wg]);
 
-    // Cooperative Matrix MulAdd sub-steps: kk = 0 and kk = 16
-    for &(ao0, ao1, bo0, bo1) in &[
-        (wm0_40, wm1_40, wn0_40, wn1_40),
-        (wm0_40_k16, wm1_40_k16, wn0_40_k16, wn1_40_k16),
-    ] {
-        let pa0 = b.access1(ptr_wg_f16, var_sha, ao0);
-        let ma0 = b.id();
-        SpvBuilder::emit(
-            &mut b.func,
-            OP_COOPERATIVE_MATRIX_LOAD_KHR,
-            &[ty_mat_a, ma0, pa0, c_layout_row, c40],
-        );
-        let pa1 = b.access1(ptr_wg_f16, var_sha, ao1);
-        let ma1 = b.id();
-        SpvBuilder::emit(
-            &mut b.func,
-            OP_COOPERATIVE_MATRIX_LOAD_KHR,
-            &[ty_mat_a, ma1, pa1, c_layout_row, c40],
-        );
-        let pb0 = b.access1(ptr_wg_f16, var_shb, bo0);
-        let mb0 = b.id();
-        SpvBuilder::emit(
-            &mut b.func,
-            OP_COOPERATIVE_MATRIX_LOAD_KHR,
-            &[ty_mat_b, mb0, pb0, c_layout_col, c40],
-        );
-        let pb1 = b.access1(ptr_wg_f16, var_shb, bo1);
-        let mb1 = b.id();
-        SpvBuilder::emit(
-            &mut b.func,
-            OP_COOPERATIVE_MATRIX_LOAD_KHR,
-            &[ty_mat_b, mb1, pb1, c_layout_col, c40],
-        );
-
-        let cur00 = b.load(ty_mat_c, fv_acc00);
-        let nxt00 = b.op3(OP_COOPERATIVE_MATRIX_MUL_ADD_KHR, ty_mat_c, ma0, mb0, cur00);
-        b.store(fv_acc00, nxt00);
-
-        let cur01 = b.load(ty_mat_c, fv_acc01);
-        let nxt01 = b.op3(OP_COOPERATIVE_MATRIX_MUL_ADD_KHR, ty_mat_c, ma0, mb1, cur01);
-        b.store(fv_acc01, nxt01);
-
-        let cur10 = b.load(ty_mat_c, fv_acc10);
-        let nxt10 = b.op3(OP_COOPERATIVE_MATRIX_MUL_ADD_KHR, ty_mat_c, ma1, mb0, cur10);
-        b.store(fv_acc10, nxt10);
-
-        let cur11 = b.load(ty_mat_c, fv_acc11);
-        let nxt11 = b.op3(OP_COOPERATIVE_MATRIX_MUL_ADD_KHR, ty_mat_c, ma1, mb1, cur11);
-        b.store(fv_acc11, nxt11);
+    // Cooperative Matrix MulAdd sub-steps: kk = 0 and kk = 16 (2x4 accumulators per warp)
+    for (ao_pair, bo_quad) in [(wm_40_k0, wn_40_k0), (wm_40_k16, wn_40_k16)] {
+        let mut ma = [0u32; 2];
+        for r in 0..2 {
+            let pa = b.access1(ptr_wg_f16, var_sha, ao_pair[r]);
+            let m_id = b.id();
+            SpvBuilder::emit(
+                &mut b.func,
+                OP_COOPERATIVE_MATRIX_LOAD_KHR,
+                &[ty_mat_a, m_id, pa, c_layout_row, c40],
+            );
+            ma[r] = m_id;
+        }
+        let mut mb = [0u32; 4];
+        for c in 0..4 {
+            let pb = b.access1(ptr_wg_f16, var_shb, bo_quad[c]);
+            let m_id = b.id();
+            SpvBuilder::emit(
+                &mut b.func,
+                OP_COOPERATIVE_MATRIX_LOAD_KHR,
+                &[ty_mat_b, m_id, pb, c_layout_col, c40],
+            );
+            mb[c] = m_id;
+        }
+        for r in 0..2 {
+            for c in 0..4 {
+                let cur = b.load(ty_mat_c, fv_acc[r][c]);
+                let nxt = b.op3(OP_COOPERATIVE_MATRIX_MUL_ADD_KHR, ty_mat_c, ma[r], mb[c], cur);
+                b.store(fv_acc[r][c], nxt);
+            }
+        }
     }
 
     SpvBuilder::emit(&mut b.func, OP_CONTROL_BARRIER, &[c_scope_wg, c_scope_wg, c_mem_wg]);
@@ -686,89 +710,128 @@ pub fn build_coopmat_gemm_f16_spv() -> Vec<u32> {
 
     b.label(lbl_k_merge);
 
-    // Epilogue: store 2x2 accumulator tiles to sh_c[64][64], barrier, bounds-checked global store + bias
-    let wm0_64 = b.op2(OP_SHL, ty_u32, wm_row0, c6);
-    let wm1_64 = b.op2(OP_SHL, ty_u32, wm_row1, c6);
-    let sc00_idx = b.op2(OP_IADD, ty_u32, wm0_64, wn_col0);
-    let sc01_idx = b.op2(OP_IADD, ty_u32, wm0_64, wn_col1);
-    let sc10_idx = b.op2(OP_IADD, ty_u32, wm1_64, wn_col0);
-    let sc11_idx = b.op2(OP_IADD, ty_u32, wm1_64, wn_col1);
+    // Fast Direct Epilogue when full 64x128 tile is in bounds, no bias, and N % 4 == 0
+    let m_end = b.op2(OP_IADD, ty_u32, m_base, c64);
+    let n_end = b.op2(OP_IADD, ty_u32, n_base, c128);
+    let m_full = b.op2(OP_ULESS_THAN_EQUAL, ty_bool, m_end, pc_m);
+    let n_full = b.op2(OP_ULESS_THAN_EQUAL, ty_bool, n_end, pc_n);
+    let no_bias = b.op2(OP_IEQUAL, ty_bool, pc_hb, c0);
+    let n_rem4 = b.op2(OP_BITWISE_AND as u16, ty_u32, pc_n, c3);
+    let n_al4 = b.op2(OP_IEQUAL, ty_bool, n_rem4, c0);
+    let mn_full = b.op2(OP_LOGICAL_AND, ty_bool, m_full, n_full);
+    let bn_ok = b.op2(OP_LOGICAL_AND, ty_bool, no_bias, n_al4);
+    let fast_ok = b.op2(OP_LOGICAL_AND, ty_bool, mn_full, bn_ok);
 
-    for (fv, sc_idx) in [
-        (fv_acc00, sc00_idx),
-        (fv_acc01, sc01_idx),
-        (fv_acc10, sc10_idx),
-        (fv_acc11, sc11_idx),
-    ] {
-        let acc = b.load(ty_mat_c, fv);
-        let dst_p = b.access1(ptr_wg_f32, var_shc, sc_idx);
-        SpvBuilder::emit(&mut b.func, OP_COOPERATIVE_MATRIX_STORE_KHR, &[dst_p, acc, c_layout_row, c64]);
+    let lbl_fast_ep = b.id();
+    let lbl_slow_ep = b.id();
+    let lbl_ep_done = b.id();
+    SpvBuilder::emit(&mut b.func, OP_SELECTION_MERGE, &[lbl_ep_done, 0]);
+    b.br_cond(fast_ok, lbl_fast_ep, lbl_slow_ep);
+
+    // Direct global OpCooperativeMatrixStoreKHR (zero shared-memory staging!)
+    b.label(lbl_fast_ep);
+    for (r, &wm_r) in wm_rows.iter().enumerate() {
+        let gm_tile = b.op2(OP_IADD, ty_u32, m_base, wm_r);
+        let row_off = b.op2(OP_IMUL, ty_u32, gm_tile, pc_n);
+        for (c, &wn_c) in wn_cols.iter().enumerate() {
+            let gn_tile = b.op2(OP_IADD, ty_u32, n_base, wn_c);
+            let out_off = b.op2(OP_IADD, ty_u32, row_off, gn_tile);
+            let out_p = b.access2(ptr_sb_f32, var_out, c0, out_off);
+            let acc = b.load(ty_mat_c, fv_acc[r][c]);
+            SpvBuilder::emit(
+                &mut b.func,
+                OP_COOPERATIVE_MATRIX_STORE_KHR,
+                &[out_p, acc, c_layout_row, pc_n],
+            );
+        }
     }
-    SpvBuilder::emit(&mut b.func, OP_CONTROL_BARRIER, &[c_scope_wg, c_scope_wg, c_mem_wg]);
+    b.br(lbl_ep_done);
 
-    // Write out valid elements of 64x64 tile: 32 iterations * 128 threads = 4096 floats
-    b.store(fv_e, c0);
-    let lbl_ep_hdr = b.id();
-    let lbl_ep_body = b.id();
-    let lbl_ep_cont = b.id();
-    let lbl_ep_merge = b.id();
-    b.br(lbl_ep_hdr);
+    // Compact per-warp sh_c[4 * 256] fallback epilogue for ragged tiles or bias addition
+    b.label(lbl_slow_ep);
+    let shc_warp_base = b.op2(OP_IMUL, ty_u32, warp_id, c256);
+    let shc_warp_p = b.access1(ptr_wg_f32, var_shc, shc_warp_base);
+    for (r, &wm_r) in wm_rows.iter().enumerate() {
+        for (c, &wn_c) in wn_cols.iter().enumerate() {
+            let acc = b.load(ty_mat_c, fv_acc[r][c]);
+            SpvBuilder::emit(
+                &mut b.func,
+                OP_COOPERATIVE_MATRIX_STORE_KHR,
+                &[shc_warp_p, acc, c_layout_row, c16],
+            );
+            SpvBuilder::emit(&mut b.func, OP_CONTROL_BARRIER, &[c_scope_wg, c_scope_wg, c_mem_wg]);
 
-    b.label(lbl_ep_hdr);
-    let e_val = b.load(ty_u32, fv_e);
-    let ep_cond = b.op2(OP_ULESS_THAN, ty_bool, e_val, c32);
-    SpvBuilder::emit(&mut b.func, OP_LOOP_MERGE, &[lbl_ep_merge, lbl_ep_cont, 0]);
-    b.br_cond(ep_cond, lbl_ep_body, lbl_ep_merge);
+            b.store(fv_e, c0);
+            let lbl_e_hdr = b.id();
+            let lbl_e_body = b.id();
+            let lbl_e_cont = b.id();
+            let lbl_e_merge = b.id();
+            b.br(lbl_e_hdr);
 
-    b.label(lbl_ep_body);
-    let e_128 = b.op2(OP_IMUL, ty_u32, e_val, c128);
-    let ep_idx = b.op2(OP_IADD, ty_u32, tid, e_128);
-    let er = b.op2(OP_SHIFT_RIGHT_LOGICAL, ty_u32, ep_idx, c6);
-    let ec = b.op2(OP_BITWISE_AND as u16, ty_u32, ep_idx, c63);
-    let gm = b.op2(OP_IADD, ty_u32, m_base, er);
-    let gn = b.op2(OP_IADD, ty_u32, n_base, ec);
-    let m_ok = b.op2(OP_ULESS_THAN, ty_bool, gm, pc_m);
-    let n_ok = b.op2(OP_ULESS_THAN, ty_bool, gn, pc_n);
-    let out_ok = b.op2(OP_LOGICAL_AND, ty_bool, m_ok, n_ok);
+            b.label(lbl_e_hdr);
+            let e_val = b.load(ty_u32, fv_e);
+            let e_cond = b.op2(OP_ULESS_THAN, ty_bool, e_val, c8);
+            SpvBuilder::emit(&mut b.func, OP_LOOP_MERGE, &[lbl_e_merge, lbl_e_cont, 0]);
+            b.br_cond(e_cond, lbl_e_body, lbl_e_merge);
 
-    let lbl_out_then = b.id();
-    let lbl_out_merge = b.id();
-    SpvBuilder::emit(&mut b.func, OP_SELECTION_MERGE, &[lbl_out_merge, 0]);
-    b.br_cond(out_ok, lbl_out_then, lbl_out_merge);
+            b.label(lbl_e_body);
+            let e_32 = b.op2(OP_SHL, ty_u32, e_val, c5);
+            let idx16 = b.op2(OP_IADD, ty_u32, lane, e_32);
+            let er = b.op2(OP_SHIFT_RIGHT_LOGICAL, ty_u32, idx16, c4);
+            let ec = b.op2(OP_BITWISE_AND as u16, ty_u32, idx16, c15);
+            let mr = b.op2(OP_IADD, ty_u32, wm_r, er);
+            let nc = b.op2(OP_IADD, ty_u32, wn_c, ec);
+            let gm = b.op2(OP_IADD, ty_u32, m_base, mr);
+            let gn = b.op2(OP_IADD, ty_u32, n_base, nc);
+            let m_ok = b.op2(OP_ULESS_THAN, ty_bool, gm, pc_m);
+            let n_ok = b.op2(OP_ULESS_THAN, ty_bool, gn, pc_n);
+            let out_ok = b.op2(OP_LOGICAL_AND, ty_bool, m_ok, n_ok);
 
-    b.label(lbl_out_then);
-    let shc_p = b.access1(ptr_wg_f32, var_shc, ep_idx);
-    let val = b.load(ty_f32, shc_p);
-    let gm_n = b.op2(OP_IMUL, ty_u32, gm, pc_n);
-    let out_off = b.op2(OP_IADD, ty_u32, gm_n, gn);
-    let out_p = b.access2(ptr_sb_f32, var_out, c0, out_off);
+            let lbl_out_then = b.id();
+            let lbl_out_merge = b.id();
+            SpvBuilder::emit(&mut b.func, OP_SELECTION_MERGE, &[lbl_out_merge, 0]);
+            b.br_cond(out_ok, lbl_out_then, lbl_out_merge);
 
-    let lbl_bs_then = b.id();
-    let lbl_bs_else = b.id();
-    let lbl_bs_merge = b.id();
-    SpvBuilder::emit(&mut b.func, OP_SELECTION_MERGE, &[lbl_bs_merge, 0]);
-    b.br_cond(has_bias_b, lbl_bs_then, lbl_bs_else);
-    b.label(lbl_bs_then);
-    let bias_p = b.access2(ptr_sb_f32, var_bias, c0, gn);
-    let bias_v = b.load(ty_f32, bias_p);
-    let sum_v = b.op2(OP_FADD, ty_f32, val, bias_v);
-    b.store(out_p, sum_v);
-    b.br(lbl_bs_merge);
-    b.label(lbl_bs_else);
-    b.store(out_p, val);
-    b.br(lbl_bs_merge);
-    b.label(lbl_bs_merge);
-    b.br(lbl_out_merge);
+            b.label(lbl_out_then);
+            let shc_idx = b.op2(OP_IADD, ty_u32, shc_warp_base, idx16);
+            let shc_p = b.access1(ptr_wg_f32, var_shc, shc_idx);
+            let val = b.load(ty_f32, shc_p);
+            let gm_n = b.op2(OP_IMUL, ty_u32, gm, pc_n);
+            let out_off = b.op2(OP_IADD, ty_u32, gm_n, gn);
+            let out_p = b.access2(ptr_sb_f32, var_out, c0, out_off);
 
-    b.label(lbl_out_merge);
-    b.br(lbl_ep_cont);
+            let lbl_bs_then = b.id();
+            let lbl_bs_else = b.id();
+            let lbl_bs_merge = b.id();
+            SpvBuilder::emit(&mut b.func, OP_SELECTION_MERGE, &[lbl_bs_merge, 0]);
+            b.br_cond(has_bias_b, lbl_bs_then, lbl_bs_else);
+            b.label(lbl_bs_then);
+            let bias_p = b.access2(ptr_sb_f32, var_bias, c0, gn);
+            let bias_v = b.load(ty_f32, bias_p);
+            let sum_v = b.op2(OP_FADD, ty_f32, val, bias_v);
+            b.store(out_p, sum_v);
+            b.br(lbl_bs_merge);
+            b.label(lbl_bs_else);
+            b.store(out_p, val);
+            b.br(lbl_bs_merge);
+            b.label(lbl_bs_merge);
+            b.br(lbl_out_merge);
 
-    b.label(lbl_ep_cont);
-    let e_next = b.op2(OP_IADD, ty_u32, e_val, c1);
-    b.store(fv_e, e_next);
-    b.br(lbl_ep_hdr);
+            b.label(lbl_out_merge);
+            b.br(lbl_e_cont);
 
-    b.label(lbl_ep_merge);
+            b.label(lbl_e_cont);
+            let e_next = b.op2(OP_IADD, ty_u32, e_val, c1);
+            b.store(fv_e, e_next);
+            b.br(lbl_e_hdr);
+
+            b.label(lbl_e_merge);
+            SpvBuilder::emit(&mut b.func, OP_CONTROL_BARRIER, &[c_scope_wg, c_scope_wg, c_mem_wg]);
+        }
+    }
+    b.br(lbl_ep_done);
+
+    b.label(lbl_ep_done);
     SpvBuilder::emit(&mut b.func, OP_RETURN, &[]);
     SpvBuilder::emit(&mut b.func, OP_FUNCTION_END, &[]);
 

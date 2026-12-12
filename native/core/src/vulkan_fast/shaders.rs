@@ -112,6 +112,14 @@ fn read_u32_raw(byte_off: u32) -> u32 {
     return (lo >> sh) | (hi << (32u - sh));
 }
 
+fn read_u32_even(byte_off: u32) -> u32 {
+    let w = byte_off >> 2u;
+    if ((byte_off & 2u) == 0u) {
+        return W_Q[w];
+    }
+    return (W_Q[w] >> 16u) | (W_Q[w + 1u] << 16u);
+}
+
 fn f16_to_f32(bits: u32) -> f32 {
     return unpack2x16float(bits & 0xFFFFu).x;
 }
@@ -121,10 +129,76 @@ fn read_f16_raw(byte_off: u32) -> f32 {
 }
 "#;
 
-/// WGSL shader: `quantize_q8_1`
+/// Computes the 1D X-workgroup dispatch count for `quantize_q8_1`.
+pub const fn quantize_q8_1_dispatch_x(k: usize, sg32_exact: bool) -> u32 {
+    let blocks_k = (k / 32) as u32;
+    if sg32_exact {
+        blocks_k.div_ceil(8)
+    } else {
+        blocks_k
+    }
+}
+
+/// WGSL shader: `quantize_q8_1` (portable `@workgroup_size(32)` or 8-block/WG `subgroupMax`/`subgroupAdd`).
 /// Quantizes row-major `[M, K]` `f32` activations into GGML-compatible `Q8_1` blocks
 /// (`9 u32` words per 32 elements: `word 0 = pack2x16float(d, s)`, `words 1..=8 = 32x i8`).
-/// Bindings: `0: X (f32)`, `1: Out (u32)`. Dispatch: `(K / 32, M, 1)`, `@workgroup_size(32)`.
+/// Bindings: `0: X (f32)`, `1: Out (u32)`.
+pub fn wgsl_quantize_q8_1_opt(sg32_exact: bool) -> &'static str {
+    if sg32_exact {
+        r#"
+struct Pc {
+    k: u32,
+    m: u32,
+}
+var<immediate> pc: Pc;
+
+@group(0) @binding(0) var<storage, read> X: array<f32>;
+@group(0) @binding(1) var<storage, read_write> OutQ: array<u32>;
+
+@compute @workgroup_size(256, 1, 1)
+fn main(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
+    let tid = lid.x;
+    let warp = tid >> 5u;
+    let lane = tid & 31u;
+    let blk = wid.x * 8u + warp;
+    let row = wid.y;
+    let blocks_k = pc.k >> 5u;
+    if (blk >= blocks_k || row >= pc.m) {
+        return;
+    }
+
+    let x_idx = row * pc.k + blk * 32u + lane;
+    let v = X[x_idx];
+    let amax = subgroupMax(abs(v));
+    let d = amax / 127.0;
+    let inv_d = select(0.0, 127.0 / amax, amax > 0.0);
+    let q = clamp(i32(round(v * inv_d)), -127, 127);
+    let sum_q = subgroupAdd(q);
+
+    let q_byte = u32(q) & 0xFFu;
+    let q1 = subgroupShuffleXor(q_byte, 1u);
+    let q2 = subgroupShuffleXor(q_byte, 2u);
+    let q3 = subgroupShuffleXor(q_byte, 3u);
+
+    let out_base = (row * blocks_k + blk) * 9u;
+    if (lane == 0u) {
+        let s_val = d * f32(sum_q);
+        OutQ[out_base] = pack2x16float(vec2<f32>(d, s_val));
+    }
+    if ((lane & 3u) == 0u) {
+        OutQ[out_base + 1u + (lane >> 2u)] = q_byte | (q1 << 8u) | (q2 << 16u) | (q3 << 24u);
+    }
+}
+"#
+    } else {
+        wgsl_quantize_q8_1()
+    }
+}
+
+/// Portable WGSL shader: `quantize_q8_1` (`@workgroup_size(32)`).
 pub fn wgsl_quantize_q8_1() -> &'static str {
     r#"
 struct Pc {
@@ -197,39 +271,47 @@ fn main(
 "#
 }
 
-/// Number of output rows computed per workgroup by [`wgsl_gemv_quant_dp4a`] (`N_ROWS = 2`, 4 warps/WG).
+/// Number of output rows computed per workgroup by [`wgsl_gemv_quant_dp4a`] (`8` rows/WG).
 pub const fn gemv_dp4a_rows_per_wg() -> u32 {
     8
 }
 
-/// Hardware `dp4a` (`dot4I8Packed` -> SPIR-V 1.6 `OpSDot`) multi-row (`N_ROWS = 2`, 8 rows/WG)
+/// Hardware `dp4a` (`dot4I8Packed` -> SPIR-V 1.6 `OpSDot`) multi-row (`8` rows/WG)
 /// Decode GEMV (`M = 1`) for `Q8_1` activations × `{Q4_K, Q6_K, Q8_0, Q4_0}` weights.
 ///
-/// Key Prompt #18B-2 optimizations:
-/// - `N_ROWS = 2` computes two adjacent rows `[row0, row0 + 1]` simultaneously while keeping
-///   quantized activations `A_Q8` in registers (2x arithmetic intensity, half `A_Q8` traffic).
-/// - `Q4_K` binds `W_Q: array<vec4<u32>>` (144 B = 9 `vec4<u32>` per 256-weight super-block,
-///   8 lanes/super-block, zero byte-extract helpers, 128-bit coalesced global loads).
-/// - `Q6_K` uses 8 lanes/super-block so `d` and `sc` are decoded once per 32-weight group
-///   instead of 8x redundantly.
+/// Key Prompt #18B-3 optimizations:
+/// - `Q4_K` uses `WG_SIZE = 64, N_ROWS = 4` (`8` rows/WG), branchless scale decode, and
+///   4x `A_Q8` register reuse across 4 output rows with `vec4<u32>` 128-bit weight loads.
+/// - `Q6_K` uses 16 lanes/super-block (`2` super-blocks/warp, `N_ROWS = 2`, `WG_SIZE = 128`),
+///   coalesced `read_u32_even` loads (zero byte loops), and `dot4I8Packed(0x01010101u, x)`
+///   to keep 6-bit weights in `[0..63]` (exact unsigned `OpSDot` without sign hacks).
+/// - `Q8_0` & `Q4_0` use `WG_SIZE = 128, N_ROWS = 2` (`8` rows/WG).
 /// - On fixed `subgroup_size == 32` GPUs (`use_subgroup_add == true`), uses warp-native
-///   `subgroupAdd(acc0)` / `subgroupAdd(acc1)` with zero shared memory and zero barriers.
+///   `subgroupAdd` with zero shared memory and zero barriers.
 ///
 /// Bindings: `0: A_Q8 (u32)`, `1: W_Q (vec4<u32> for Q4_K, u32 otherwise)`, `2: Bias (f32)`, `3: Out (f32)`.
-/// Dispatch: `(ceil(N / 8), 1, 1)`, `@workgroup_size(128, 1, 1)`.
+/// Dispatch: `(ceil(N / 8), 1, 1)`.
 pub fn wgsl_gemv_quant_dp4a(qtype: QuantType, use_subgroup_add: bool) -> String {
     let mut s = String::new();
-    let w_elem = if qtype == QuantType::Q4_K { "vec4<u32>" } else { "u32" };
+    let is_q4k = qtype == QuantType::Q4_K;
+    let wg_size: u32 = if is_q4k { 64 } else { 128 };
+    let w_elem = if is_q4k { "vec4<u32>" } else { "u32" };
     let smem_decl = if use_subgroup_add {
-        ""
+        String::new()
+    } else if is_q4k {
+        format!(
+            "var<workgroup> smem_acc0: array<f32, {wg_size}>;\n\
+             var<workgroup> smem_acc1: array<f32, {wg_size}>;\n\
+             var<workgroup> smem_acc2: array<f32, {wg_size}>;\n\
+             var<workgroup> smem_acc3: array<f32, {wg_size}>;"
+        )
     } else {
-        "var<workgroup> smem_acc0: array<f32, 128>;\nvar<workgroup> smem_acc1: array<f32, 128>;"
+        format!(
+            "var<workgroup> smem_acc0: array<f32, {wg_size}>;\n\
+             var<workgroup> smem_acc1: array<f32, {wg_size}>;"
+        )
     };
-    let readers = if qtype == QuantType::Q4_K {
-        ""
-    } else {
-        COMMON_QUANT_READERS
-    };
+    let readers = if is_q4k { "" } else { COMMON_QUANT_READERS };
 
     let _ = writeln!(
         s,
@@ -259,7 +341,9 @@ var<immediate> pc: Pc;
 fn q4k_blk_lane_dot(
     bw: u32,
     block_lane: u32,
-    c: u32,
+    is_hi: bool,
+    sh0: u32,
+    sh1: u32,
     vp: u32,
     ds0: vec2<f32>,
     ds1: vec2<f32>,
@@ -268,27 +352,13 @@ fn q4k_blk_lane_dot(
 ) -> f32 {{
     let v0 = W_Q[bw];
     let dd = unpack2x16float(v0.x);
-    var sc0: u32;
-    var mn0: u32;
-    var sc1: u32;
-    var mn1: u32;
-    if (c < 2u) {{
-        let sh0 = c * 16u;
-        let sh1 = sh0 + 8u;
-        sc0 = (v0.y >> sh0) & 63u;
-        mn0 = (v0.z >> sh0) & 63u;
-        sc1 = (v0.y >> sh1) & 63u;
-        mn1 = (v0.z >> sh1) & 63u;
-    }} else {{
-        let sh0 = (c - 2u) * 16u;
-        let sh1 = sh0 + 8u;
-        let b_hi0 = (v0.w >> sh0) & 0xFFu;
-        sc0 = (b_hi0 & 0x0Fu) | (((v0.y >> (sh0 + 6u)) & 3u) << 4u);
-        mn0 = (b_hi0 >> 4u) | (((v0.z >> (sh0 + 6u)) & 3u) << 4u);
-        let b_hi1 = (v0.w >> sh1) & 0xFFu;
-        sc1 = (b_hi1 & 0x0Fu) | (((v0.y >> (sh1 + 6u)) & 3u) << 4u);
-        mn1 = (b_hi1 >> 4u) | (((v0.z >> (sh1 + 6u)) & 3u) << 4u);
-    }}
+    let b_hi0 = (v0.w >> sh0) & 0xFFu;
+    let b_hi1 = (v0.w >> sh1) & 0xFFu;
+    let sc0 = select((v0.y >> sh0) & 63u, (b_hi0 & 0x0Fu) | (((v0.y >> (sh0 + 6u)) & 3u) << 4u), is_hi);
+    let mn0 = select((v0.z >> sh0) & 63u, (b_hi0 >> 4u) | (((v0.z >> (sh0 + 6u)) & 3u) << 4u), is_hi);
+    let sc1 = select((v0.y >> sh1) & 63u, (b_hi1 & 0x0Fu) | (((v0.y >> (sh1 + 6u)) & 3u) << 4u), is_hi);
+    let mn1 = select((v0.z >> sh1) & 63u, (b_hi1 >> 4u) | (((v0.z >> (sh1 + 6u)) & 3u) << 4u), is_hi);
+
     let qv = W_Q[bw + 1u + block_lane];
     let dp0 = dot4I8Packed(qv.x & 0x0F0F0F0Fu, a0_0)
             + dot4I8Packed(qv.y & 0x0F0F0F0Fu, a0_1)
@@ -308,11 +378,40 @@ fn q4k_blk_lane_dot(
             let _ = writeln!(
                 s,
                 r#"
-fn q6k_q4_i8(blk: u32, ql_grp_off: u32, qh_grp_off: u32, l: u32, ql_shift: u32, qh_shift: u32) -> u32 {{
-    let ql4 = (read_u32_raw(blk + ql_grp_off + l) >> ql_shift) & 0x0F0F0F0Fu;
-    let qh4 = ((read_u32_raw(blk + qh_grp_off + l) >> qh_shift) & 0x03030303u) << 4u;
-    let q_u6 = ql4 | qh4;
-    return ((q_u6 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+fn q6k_16w_dot(
+    blk: u32,
+    half: u32,
+    l4: u32,
+    sc_sh0: u32,
+    sc_sh1: u32,
+    dx0: f32, dx1: f32, dx2: f32, dx3: f32,
+    x0: u32, x1: u32, x2: u32, x3: u32,
+    sx0: i32, sx1: i32, sx2: i32, sx3: i32,
+) -> f32 {{
+    let d_b = read_f16_raw(blk + 208u);
+    let sc_off = blk + 192u + half * 8u;
+    let sc_w0 = read_u32_even(sc_off);
+    let sc_w1 = read_u32_even(sc_off + 4u);
+    let sc0 = f32(extractBits(i32(sc_w0), sc_sh0, 8u));
+    let sc1 = f32(extractBits(i32(sc_w0), sc_sh1, 8u));
+    let sc2 = f32(extractBits(i32(sc_w1), sc_sh0, 8u));
+    let sc3 = f32(extractBits(i32(sc_w1), sc_sh1, 8u));
+
+    let ql_base = blk + half * 64u + l4;
+    let ql_lo = read_u32_even(ql_base);
+    let ql_hi = read_u32_even(ql_base + 32u);
+    let qh = read_u32_even(blk + 128u + half * 32u + l4);
+
+    let q0 = (ql_lo & 0x0F0F0F0Fu) | ((qh & 0x03030303u) << 4u);
+    let q1 = (ql_hi & 0x0F0F0F0Fu) | (((qh >> 2u) & 0x03030303u) << 4u);
+    let q2 = ((ql_lo >> 4u) & 0x0F0F0F0Fu) | (((qh >> 4u) & 0x03030303u) << 4u);
+    let q3 = ((ql_hi >> 4u) & 0x0F0F0F0Fu) | (((qh >> 6u) & 0x03030303u) << 4u);
+
+    let p0 = f32(dot4I8Packed(q0, x0) - 32 * sx0) * (sc0 * dx0);
+    let p1 = f32(dot4I8Packed(q1, x1) - 32 * sx1) * (sc1 * dx1);
+    let p2 = f32(dot4I8Packed(q2, x2) - 32 * sx2) * (sc2 * dx2);
+    let p3 = f32(dot4I8Packed(q3, x3) - 32 * sx3) * (sc3 * dx3);
+    return d_b * (p0 + p1 + p2 + p3);
 }}
 "#
             );
@@ -356,39 +455,43 @@ fn q4_0_half_dot(
         }
     }
 
-    let _ = writeln!(
-        s,
-        r#"
-@compute @workgroup_size(128, 1, 1)
+    if is_q4k {
+        let _ = writeln!(
+            s,
+            r#"
+@compute @workgroup_size(64, 1, 1)
 fn main(
     @builtin(local_invocation_id) lid: vec3<u32>,
     @builtin(workgroup_id) wid: vec3<u32>,
 ) {{
     let tid = lid.x;
-    let pair_slot = tid >> 5u;
+    let warp_slot = tid >> 5u;
     let lane = tid & 31u;
-    let row0 = wid.x * 8u + pair_slot * 2u;
+    let row0 = wid.x * 8u + warp_slot * 4u;
     let row1 = row0 + 1u;
+    let row2 = row0 + 2u;
+    let row3 = row0 + 3u;
     let has_r0 = row0 < pc.n;
     let has_r1 = row1 < pc.n;
+    let has_r2 = row2 < pc.n;
+    let has_r3 = row3 < pc.n;
     var acc0: f32 = 0.0;
     var acc1: f32 = 0.0;
+    var acc2: f32 = 0.0;
+    var acc3: f32 = 0.0;
     if (has_r0) {{
-"#
-    );
-
-    match qtype {
-        QuantType::Q4_K => {
-            let _ = writeln!(
-                s,
-                r#"
         let num_blocks = pc.k >> 8u;
         let row_v4s = num_blocks * 9u;
         let row0_v = row0 * row_v4s;
         let row1_v = row1 * row_v4s;
+        let row2_v = row2 * row_v4s;
+        let row3_v = row3 * row_v4s;
         let block_lane = lane & 7u;
         let c = block_lane >> 1u;
         let vp = block_lane & 1u;
+        let is_hi = c >= 2u;
+        let sh0 = (c & 1u) * 16u;
+        let sh1 = sh0 + 8u;
         let sub_lo = c * 2u;
         let sub_hi = sub_lo + 1u;
         for (var b_base = 0u; b_base < num_blocks; b_base = b_base + 4u) {{
@@ -411,20 +514,154 @@ fn main(
 
                 let b_v = b * 9u;
                 acc0 = acc0 + q4k_blk_lane_dot(
-                    row0_v + b_v, block_lane, c, vp, ds0, ds1,
+                    row0_v + b_v, block_lane, is_hi, sh0, sh1, vp, ds0, ds1,
                     a0_0, a0_1, a0_2, a0_3, a1_0, a1_1, a1_2, a1_3,
                 );
                 if (has_r1) {{
                     acc1 = acc1 + q4k_blk_lane_dot(
-                        row1_v + b_v, block_lane, c, vp, ds0, ds1,
+                        row1_v + b_v, block_lane, is_hi, sh0, sh1, vp, ds0, ds1,
+                        a0_0, a0_1, a0_2, a0_3, a1_0, a1_1, a1_2, a1_3,
+                    );
+                }}
+                if (has_r2) {{
+                    acc2 = acc2 + q4k_blk_lane_dot(
+                        row2_v + b_v, block_lane, is_hi, sh0, sh1, vp, ds0, ds1,
+                        a0_0, a0_1, a0_2, a0_3, a1_0, a1_1, a1_2, a1_3,
+                    );
+                }}
+                if (has_r3) {{
+                    acc3 = acc3 + q4k_blk_lane_dot(
+                        row3_v + b_v, block_lane, is_hi, sh0, sh1, vp, ds0, ds1,
                         a0_0, a0_1, a0_2, a0_3, a1_0, a1_1, a1_2, a1_3,
                     );
                 }}
             }}
         }}
+    }}
+"#
+        );
+        if use_subgroup_add {
+            let _ = writeln!(
+                s,
+                r#"
+    let sum0 = subgroupAdd(acc0);
+    let sum1 = subgroupAdd(acc1);
+    let sum2 = subgroupAdd(acc2);
+    let sum3 = subgroupAdd(acc3);
+    if (lane == 0u) {{
+        if (has_r0) {{
+            var r0 = sum0;
+            if (pc.has_bias != 0u) {{ r0 = r0 + Bias[row0]; }}
+            Out[row0] = r0;
+        }}
+        if (has_r1) {{
+            var r1 = sum1;
+            if (pc.has_bias != 0u) {{ r1 = r1 + Bias[row1]; }}
+            Out[row1] = r1;
+        }}
+        if (has_r2) {{
+            var r2 = sum2;
+            if (pc.has_bias != 0u) {{ r2 = r2 + Bias[row2]; }}
+            Out[row2] = r2;
+        }}
+        if (has_r3) {{
+            var r3 = sum3;
+            if (pc.has_bias != 0u) {{ r3 = r3 + Bias[row3]; }}
+            Out[row3] = r3;
+        }}
+    }}
+}}
+"#
+            );
+        } else {
+            let _ = writeln!(
+                s,
+                r#"
+    smem_acc0[tid] = acc0;
+    smem_acc1[tid] = acc1;
+    smem_acc2[tid] = acc2;
+    smem_acc3[tid] = acc3;
+    workgroupBarrier();
+    if (lane < 16u) {{
+        smem_acc0[tid] = smem_acc0[tid] + smem_acc0[tid + 16u];
+        smem_acc1[tid] = smem_acc1[tid] + smem_acc1[tid + 16u];
+        smem_acc2[tid] = smem_acc2[tid] + smem_acc2[tid + 16u];
+        smem_acc3[tid] = smem_acc3[tid] + smem_acc3[tid + 16u];
+    }}
+    workgroupBarrier();
+    if (lane < 8u) {{
+        smem_acc0[tid] = smem_acc0[tid] + smem_acc0[tid + 8u];
+        smem_acc1[tid] = smem_acc1[tid] + smem_acc1[tid + 8u];
+        smem_acc2[tid] = smem_acc2[tid] + smem_acc2[tid + 8u];
+        smem_acc3[tid] = smem_acc3[tid] + smem_acc3[tid + 8u];
+    }}
+    workgroupBarrier();
+    if (lane < 4u) {{
+        smem_acc0[tid] = smem_acc0[tid] + smem_acc0[tid + 4u];
+        smem_acc1[tid] = smem_acc1[tid] + smem_acc1[tid + 4u];
+        smem_acc2[tid] = smem_acc2[tid] + smem_acc2[tid + 4u];
+        smem_acc3[tid] = smem_acc3[tid] + smem_acc3[tid + 4u];
+    }}
+    workgroupBarrier();
+    if (lane < 2u) {{
+        smem_acc0[tid] = smem_acc0[tid] + smem_acc0[tid + 2u];
+        smem_acc1[tid] = smem_acc1[tid] + smem_acc1[tid + 2u];
+        smem_acc2[tid] = smem_acc2[tid] + smem_acc2[tid + 2u];
+        smem_acc3[tid] = smem_acc3[tid] + smem_acc3[tid + 2u];
+    }}
+    workgroupBarrier();
+    if (lane == 0u) {{
+        if (has_r0) {{
+            var r0 = smem_acc0[tid] + smem_acc0[tid + 1u];
+            if (pc.has_bias != 0u) {{ r0 = r0 + Bias[row0]; }}
+            Out[row0] = r0;
+        }}
+        if (has_r1) {{
+            var r1 = smem_acc1[tid] + smem_acc1[tid + 1u];
+            if (pc.has_bias != 0u) {{ r1 = r1 + Bias[row1]; }}
+            Out[row1] = r1;
+        }}
+        if (has_r2) {{
+            var r2 = smem_acc2[tid] + smem_acc2[tid + 1u];
+            if (pc.has_bias != 0u) {{ r2 = r2 + Bias[row2]; }}
+            Out[row2] = r2;
+        }}
+        if (has_r3) {{
+            var r3 = smem_acc3[tid] + smem_acc3[tid + 1u];
+            if (pc.has_bias != 0u) {{ r3 = r3 + Bias[row3]; }}
+            Out[row3] = r3;
+        }}
+    }}
+}}
 "#
             );
         }
+        return s;
+    }
+
+    let _ = writeln!(
+        s,
+        r#"
+@compute @workgroup_size(128, 1, 1)
+fn main(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {{
+    let tid = lid.x;
+    let pair_slot = tid >> 5u;
+    let lane = tid & 31u;
+    let row0 = wid.x * 8u + pair_slot * 2u;
+    let row1 = row0 + 1u;
+    let has_r0 = row0 < pc.n;
+    let has_r1 = row1 < pc.n;
+    var acc0: f32 = 0.0;
+    var acc1: f32 = 0.0;
+    if (has_r0) {{
+"#
+    );
+
+    match qtype {
+        QuantType::Q4_K => unreachable!(),
         QuantType::Q6_K => {
             let _ = writeln!(
                 s,
@@ -433,62 +670,46 @@ fn main(
         let row_bytes = num_blocks * 210u;
         let row0_b = row0 * row_bytes;
         let row1_b = row1 * row_bytes;
-        let block_lane = lane & 7u;
-        let half = block_lane >> 2u;
-        let grp = block_lane & 3u;
-        let ql_grp_off = half * 64u + select(0u, 32u, (grp & 1u) != 0u);
-        let qh_grp_off = 128u + half * 32u;
-        let sc_off = 192u + half * 8u + grp * 2u;
-        let ql_shift = select(0u, 4u, grp >= 2u);
-        let qh_shift = grp * 2u;
+        let sub = lane & 15u;
+        let half = sub >> 3u;
+        let l_grp = sub & 7u;
+        let l4 = l_grp * 4u;
+        let is_hi = l_grp >> 2u;
+        let sc_sh0 = is_hi * 8u;
+        let sc_sh1 = 16u + sc_sh0;
+        let x_off = 1u + l_grp;
 
-        for (var b_base = 0u; b_base < num_blocks; b_base = b_base + 4u) {{
-            let b = b_base + (lane >> 3u);
+        for (var b_base = 0u; b_base < num_blocks; b_base = b_base + 2u) {{
+            let b = b_base + (lane >> 4u);
             if (b < num_blocks) {{
-                let a_base = (b * 8u + block_lane) * 9u;
-                let ds_x = unpack2x16float(A_Q8[a_base]).x;
+                let a_blk0 = b * 8u + half * 4u;
+                let a0_base = a_blk0 * 9u;
+                let a1_base = a0_base + 9u;
+                let a2_base = a0_base + 18u;
+                let a3_base = a0_base + 27u;
+                let dx0 = unpack2x16float(A_Q8[a0_base]).x;
+                let dx1 = unpack2x16float(A_Q8[a1_base]).x;
+                let dx2 = unpack2x16float(A_Q8[a2_base]).x;
+                let dx3 = unpack2x16float(A_Q8[a3_base]).x;
+                let x0 = A_Q8[a0_base + x_off];
+                let x1 = A_Q8[a1_base + x_off];
+                let x2 = A_Q8[a2_base + x_off];
+                let x3 = A_Q8[a3_base + x_off];
+                let sx0 = dot4I8Packed(0x01010101u, x0);
+                let sx1 = dot4I8Packed(0x01010101u, x1);
+                let sx2 = dot4I8Packed(0x01010101u, x2);
+                let sx3 = dot4I8Packed(0x01010101u, x3);
+
                 let blk_off = b * 210u;
-                let blk0 = row0_b + blk_off;
-                let d0 = read_f16_raw(blk0 + 208u);
-                let sc0_lo = f32(read_i8_raw(blk0 + sc_off));
-                let sc0_hi = f32(read_i8_raw(blk0 + sc_off + 1u));
-                var d1: f32 = 0.0;
-                var sc1_lo: f32 = 0.0;
-                var sc1_hi: f32 = 0.0;
-                let blk1 = row1_b + blk_off;
+                acc0 = acc0 + q6k_16w_dot(
+                    row0_b + blk_off, half, l4, sc_sh0, sc_sh1,
+                    dx0, dx1, dx2, dx3, x0, x1, x2, x3, sx0, sx1, sx2, sx3,
+                );
                 if (has_r1) {{
-                    d1 = read_f16_raw(blk1 + 208u);
-                    sc1_lo = f32(read_i8_raw(blk1 + sc_off));
-                    sc1_hi = f32(read_i8_raw(blk1 + sc_off + 1u));
-                }}
-
-                var s0_lo: i32 = 0;
-                var s1_lo: i32 = 0;
-                for (var w = 0u; w < 4u; w = w + 1u) {{
-                    let aw = A_Q8[a_base + 1u + w];
-                    let q0 = q6k_q4_i8(blk0, ql_grp_off, qh_grp_off, w * 4u, ql_shift, qh_shift);
-                    s0_lo = s0_lo + dot4I8Packed(q0, aw);
-                    if (has_r1) {{
-                        let q1 = q6k_q4_i8(blk1, ql_grp_off, qh_grp_off, w * 4u, ql_shift, qh_shift);
-                        s1_lo = s1_lo + dot4I8Packed(q1, aw);
-                    }}
-                }}
-
-                var s0_hi: i32 = 0;
-                var s1_hi: i32 = 0;
-                for (var w = 4u; w < 8u; w = w + 1u) {{
-                    let aw = A_Q8[a_base + 1u + w];
-                    let q0 = q6k_q4_i8(blk0, ql_grp_off, qh_grp_off, w * 4u, ql_shift, qh_shift);
-                    s0_hi = s0_hi + dot4I8Packed(q0, aw);
-                    if (has_r1) {{
-                        let q1 = q6k_q4_i8(blk1, ql_grp_off, qh_grp_off, w * 4u, ql_shift, qh_shift);
-                        s1_hi = s1_hi + dot4I8Packed(q1, aw);
-                    }}
-                }}
-
-                acc0 = acc0 + d0 * ds_x * (f32(s0_lo) * sc0_lo + f32(s0_hi) * sc0_hi);
-                if (has_r1) {{
-                    acc1 = acc1 + d1 * ds_x * (f32(s1_lo) * sc1_lo + f32(s1_hi) * sc1_hi);
+                    acc1 = acc1 + q6k_16w_dot(
+                        row1_b + blk_off, half, l4, sc_sh0, sc_sh1,
+                        dx0, dx1, dx2, dx3, x0, x1, x2, x3, sx0, sx1, sx2, sx3,
+                    );
                 }}
             }}
         }}
@@ -967,8 +1188,8 @@ fn main(
 /// Number of workitems collaborating per quantized block in [`wgsl_dequant_to_f16`].
 pub const fn dequant_lanes_per_block(qtype: QuantType) -> u32 {
     match qtype {
-        QuantType::Q4_0 | QuantType::Q8_0 => 4,
-        QuantType::Q4_K | QuantType::Q6_K => 8,
+        QuantType::Q4_0 | QuantType::Q8_0 | QuantType::Q4_K => 4,
+        QuantType::Q6_K => 8,
     }
 }
 
@@ -984,11 +1205,110 @@ pub fn dequant_dispatch_x(qtype: QuantType, rows: usize, cols: usize) -> u32 {
 }
 
 /// Dequantizes `[N, K]` quantized weights into packed `F16` (`u32` pairs `[N, K/2]`)
-/// for high-speed Prefill tiled GEMM (`matmul_f32_f16_tiled`) using coalesced block-wise
-/// extraction (zero repeated scale/header reads per element).
-/// Bindings: `0: W_Q (u32)`, `1: OutF16 (u32)`.
+/// for high-speed Prefill tiled GEMM (`matmul_f32_f16_tiled` / `coopmat_gemm_f16`) using
+/// coalesced 128-bit `vec4<u32>` (`Q4_K`) and word-aligned extraction.
+/// Bindings: `0: W_Q (vec4<u32> for Q4_K, u32 otherwise)`, `1: OutF16 (vec4<u32> for Q4_K, u32 otherwise)`.
 /// Dispatch: `(dequant_dispatch_x(qtype, N, K), 1, 1)`, `@workgroup_size(256, 1, 1)`.
 pub fn wgsl_dequant_to_f16(qtype: QuantType) -> String {
+    if qtype == QuantType::Q4_K {
+        return r#"
+struct Pc {
+    n: u32,
+    k: u32,
+}
+var<immediate> pc: Pc;
+
+@group(0) @binding(0) var<storage, read> W_Q: array<vec4<u32>>;
+@group(0) @binding(1) var<storage, read_write> OutF16: array<vec4<u32>>;
+
+fn pack_lo4(w: u32, d_sc: f32, m_off: f32) -> vec2<u32> {
+    let p0 = pack2x16float(vec2<f32>(
+        d_sc * f32(w & 0x0Fu) - m_off,
+        d_sc * f32((w >> 8u) & 0x0Fu) - m_off,
+    ));
+    let p1 = pack2x16float(vec2<f32>(
+        d_sc * f32((w >> 16u) & 0x0Fu) - m_off,
+        d_sc * f32((w >> 24u) & 0x0Fu) - m_off,
+    ));
+    return vec2<u32>(p0, p1);
+}
+
+fn pack_hi4(w: u32, d_sc: f32, m_off: f32) -> vec2<u32> {
+    let p0 = pack2x16float(vec2<f32>(
+        d_sc * f32((w >> 4u) & 0x0Fu) - m_off,
+        d_sc * f32((w >> 12u) & 0x0Fu) - m_off,
+    ));
+    let p1 = pack2x16float(vec2<f32>(
+        d_sc * f32((w >> 20u) & 0x0Fu) - m_off,
+        d_sc * f32(w >> 28u) - m_off,
+    ));
+    return vec2<u32>(p0, p1);
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let tid = gid.x;
+    let total_blocks = (pc.n * pc.k) >> 8u;
+    let blk_id = tid >> 2u;
+    if (blk_id >= total_blocks) {
+        return;
+    }
+    let c = tid & 3u;
+    let bw = blk_id * 9u;
+    let v0 = W_Q[bw];
+    let dm = unpack2x16float(v0.x);
+
+    let is_hi = c >= 2u;
+    let sh0 = (c & 1u) * 16u;
+    let sh1 = sh0 + 8u;
+    let b_hi0 = (v0.w >> sh0) & 0xFFu;
+    let b_hi1 = (v0.w >> sh1) & 0xFFu;
+    let sc0 = select((v0.y >> sh0) & 63u, (b_hi0 & 0x0Fu) | (((v0.y >> (sh0 + 6u)) & 3u) << 4u), is_hi);
+    let mn0 = select((v0.z >> sh0) & 63u, (b_hi0 >> 4u) | (((v0.z >> (sh0 + 6u)) & 3u) << 4u), is_hi);
+    let sc1 = select((v0.y >> sh1) & 63u, (b_hi1 & 0x0Fu) | (((v0.y >> (sh1 + 6u)) & 3u) << 4u), is_hi);
+    let mn1 = select((v0.z >> sh1) & 63u, (b_hi1 >> 4u) | (((v0.z >> (sh1 + 6u)) & 3u) << 4u), is_hi);
+
+    let d_sc0 = dm.x * f32(sc0);
+    let m_off0 = dm.y * f32(mn0);
+    let d_sc1 = dm.x * f32(sc1);
+    let m_off1 = dm.y * f32(mn1);
+
+    let qs0 = W_Q[bw + 1u + c * 2u];
+    let qs1 = W_Q[bw + 2u + c * 2u];
+    let out_v4 = blk_id * 32u + c * 8u;
+
+    let lo0_a = pack_lo4(qs0.x, d_sc0, m_off0);
+    let lo0_b = pack_lo4(qs0.y, d_sc0, m_off0);
+    OutF16[out_v4] = vec4<u32>(lo0_a.x, lo0_a.y, lo0_b.x, lo0_b.y);
+    let lo0_c = pack_lo4(qs0.z, d_sc0, m_off0);
+    let lo0_d = pack_lo4(qs0.w, d_sc0, m_off0);
+    OutF16[out_v4 + 1u] = vec4<u32>(lo0_c.x, lo0_c.y, lo0_d.x, lo0_d.y);
+
+    let lo1_a = pack_lo4(qs1.x, d_sc0, m_off0);
+    let lo1_b = pack_lo4(qs1.y, d_sc0, m_off0);
+    OutF16[out_v4 + 2u] = vec4<u32>(lo1_a.x, lo1_a.y, lo1_b.x, lo1_b.y);
+    let lo1_c = pack_lo4(qs1.z, d_sc0, m_off0);
+    let lo1_d = pack_lo4(qs1.w, d_sc0, m_off0);
+    OutF16[out_v4 + 3u] = vec4<u32>(lo1_c.x, lo1_c.y, lo1_d.x, lo1_d.y);
+
+    let hi0_a = pack_hi4(qs0.x, d_sc1, m_off1);
+    let hi0_b = pack_hi4(qs0.y, d_sc1, m_off1);
+    OutF16[out_v4 + 4u] = vec4<u32>(hi0_a.x, hi0_a.y, hi0_b.x, hi0_b.y);
+    let hi0_c = pack_hi4(qs0.z, d_sc1, m_off1);
+    let hi0_d = pack_hi4(qs0.w, d_sc1, m_off1);
+    OutF16[out_v4 + 5u] = vec4<u32>(hi0_c.x, hi0_c.y, hi0_d.x, hi0_d.y);
+
+    let hi1_a = pack_hi4(qs1.x, d_sc1, m_off1);
+    let hi1_b = pack_hi4(qs1.y, d_sc1, m_off1);
+    OutF16[out_v4 + 6u] = vec4<u32>(hi1_a.x, hi1_a.y, hi1_b.x, hi1_b.y);
+    let hi1_c = pack_hi4(qs1.z, d_sc1, m_off1);
+    let hi1_d = pack_hi4(qs1.w, d_sc1, m_off1);
+    OutF16[out_v4 + 7u] = vec4<u32>(hi1_c.x, hi1_c.y, hi1_d.x, hi1_d.y);
+}
+"#
+        .to_owned();
+    }
+
     let mut s = format!(
         r#"
 struct Pc {{
@@ -1005,6 +1325,7 @@ var<immediate> pc: Pc;
     );
 
     match qtype {
+        QuantType::Q4_K => unreachable!(),
         QuantType::Q4_0 => {
             let _ = writeln!(
                 s,
@@ -1073,60 +1394,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         let q3 = extractBits(i32(q_word), 24u, 8u);
         OutF16[out_base + w * 2u] = pack2x16float(vec2<f32>(f32(q0) * d, f32(q1) * d));
         OutF16[out_base + w * 2u + 1u] = pack2x16float(vec2<f32>(f32(q2) * d, f32(q3) * d));
-    }}
-}}
-"#
-            );
-        }
-        QuantType::Q4_K => {
-            let _ = writeln!(
-                s,
-                r#"
-@compute @workgroup_size(256, 1, 1)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
-    let tid = gid.x;
-    let total_blocks = (pc.n * pc.k) >> 8u;
-    let blk_id = tid >> 3u;
-    if (blk_id >= total_blocks) {{
-        return;
-    }}
-    let sub = tid & 7u;
-    let blk_word = blk_id * 36u; // 144 bytes = 36 u32s
-    let dm_word = W_Q[blk_word];
-    let dm = unpack2x16float(dm_word);
-    let sc0 = W_Q[blk_word + 1u];
-    let sc1 = W_Q[blk_word + 2u];
-    let sc2 = W_Q[blk_word + 3u];
-
-    var sc: u32;
-    var mn: u32;
-    if (sub < 4u) {{
-        let sh = sub * 8u;
-        sc = (sc0 >> sh) & 63u;
-        mn = (sc1 >> sh) & 63u;
-    }} else {{
-        let sh = (sub - 4u) * 8u;
-        let b_hi = (sc2 >> sh) & 0xFFu;
-        sc = (b_hi & 0x0Fu) | ((((sc0 >> sh) >> 6u) & 3u) << 4u);
-        mn = (b_hi >> 4u) | ((((sc1 >> sh) >> 6u) & 3u) << 4u);
-    }}
-    let d_sc = dm.x * f32(sc);
-    let m_off = dm.y * f32(mn);
-
-    let c = sub >> 1u;
-    let hi_half = sub & 1u;
-    let nib_shift = select(0u, 4u, hi_half != 0u);
-    let qs_base = blk_word + 4u + c * 8u;
-    let out_base = blk_id * 128u + sub * 16u;
-
-    for (var i = 0u; i < 8u; i = i + 1u) {{
-        let qw = W_Q[qs_base + i] >> nib_shift;
-        let q0 = f32(qw & 0x0Fu);
-        let q1 = f32((qw >> 8u) & 0x0Fu);
-        let q2 = f32((qw >> 16u) & 0x0Fu);
-        let q3 = f32((qw >> 24u) & 0x0Fu);
-        OutF16[out_base + i * 2u] = pack2x16float(vec2<f32>(d_sc * q0 - m_off, d_sc * q1 - m_off));
-        OutF16[out_base + i * 2u + 1u] = pack2x16float(vec2<f32>(d_sc * q2 - m_off, d_sc * q3 - m_off));
     }}
 }}
 "#
@@ -1530,14 +1797,20 @@ mod tests {
 
     #[test]
     fn all_gemv_and_gemm_shaders_compile_and_dp4a_emits_opsdot() {
-        let spv_q8 = compile_wgsl_to_spv(
-            "quantize_q8_1",
-            wgsl_quantize_q8_1(),
-            "main",
-            CompileFlags { spirv_1_6: true, ..Default::default() },
-        )
-        .expect("quantize_q8_1 spv");
-        assert!(spv_q8.len() > 20);
+        for sg32 in [false, true] {
+            let spv_q8 = compile_wgsl_to_spv(
+                &format!("quantize_q8_1_sg{sg32}"),
+                wgsl_quantize_q8_1_opt(sg32),
+                "main",
+                CompileFlags {
+                    spirv_1_6: true,
+                    subgroups: sg32,
+                    ..Default::default()
+                },
+            )
+            .expect("quantize_q8_1 spv");
+            assert!(spv_q8.len() > 20);
+        }
 
         for q in [QuantType::Q4_0, QuantType::Q8_0, QuantType::Q4_K, QuantType::Q6_K] {
             for use_sg in [false, true] {

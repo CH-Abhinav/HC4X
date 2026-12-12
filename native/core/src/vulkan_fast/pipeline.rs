@@ -128,6 +128,17 @@ impl FastOpProfiler {
     }
 }
 
+/// Pre-resolved Vulkan compute pipeline + layout pair for zero-lookup decode dispatches.
+#[derive(Clone, Copy, Debug)]
+pub struct FastPipeline {
+    pub(crate) pipeline: vk::Pipeline,
+    pub(crate) layout: vk::PipelineLayout,
+}
+
+// SAFETY: Opaque Vulkan handles synchronized externally by `&mut VulkanFastDevice`.
+unsafe impl Send for FastPipeline {}
+unsafe impl Sync for FastPipeline {}
+
 struct CachedPipeline {
     pipeline: vk::Pipeline,
     arity: usize,
@@ -383,6 +394,11 @@ impl VulkanFastPipelines {
             .ok_or_else(|| Hc4jError::GpuValidation(format!("missing vulkan_fast pipeline: {key}")))?;
         Ok((p.pipeline, self.pipe_layouts[p.arity]))
     }
+
+    pub(crate) fn get_handle(&self, key: &str) -> Hc4jResult<FastPipeline> {
+        let (pipeline, layout) = self.get(key)?;
+        Ok(FastPipeline { pipeline, layout })
+    }
 }
 
 /// Active single-`VkCommandBuffer` batch state tracking barriers, CPU encode time,
@@ -390,6 +406,7 @@ impl VulkanFastPipelines {
 pub(crate) struct BatchState {
     pub profile: bool,
     pub has_prior_compute: bool,
+    pub last_pipeline: vk::Pipeline,
     pub active_stage: Option<(ProfileStage, u32)>,
     pub stage_ranges: Vec<(ProfileStage, u32, u32)>,
     pub next_query: u32,
@@ -398,12 +415,14 @@ pub(crate) struct BatchState {
 }
 
 impl BatchState {
-    pub fn new(profile: bool) -> Self {
+    pub fn new(profile: bool, mut stage_ranges: Vec<(ProfileStage, u32, u32)>) -> Self {
+        stage_ranges.clear();
         Self {
             profile,
             has_prior_compute: false,
+            last_pipeline: vk::Pipeline::null(),
             active_stage: None,
-            stage_ranges: Vec::new(),
+            stage_ranges,
             next_query: 0,
             dropped_intervals: 0,
             encode_start: std::time::Instant::now(),

@@ -1,7 +1,5 @@
 //! Bare-metal WGSL compute shaders for LLM tensor/attention/norm/argmax ops in `vulkan_fast`.
 
-use std::fmt::Write as _;
-
 /// Token embedding lookup (`F32`, `F16`, `BF16`, `Q4_0`, `Q8_0`, `Q4_K`, `Q6_K`) with scale.
 /// Format codes: `0=F32, 1=F16, 2=BF16, 3=Q4_0, 4=Q8_0, 5=Q4_K, 6=Q6_K`.
 /// Bindings: `0: Tokens (u32)`, `1: Table (u32)`, `2: Out (f32)`.
@@ -130,9 +128,150 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 "#
 }
 
+/// Subgroup strategy for `vulkan_fast` attention & norm kernels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttnSubgroupMode {
+    /// Fixed 32-lane subgroups (`min == 32 && max == 32 && subgroup_arithmetic`).
+    FixedWave32,
+    /// Variable subgroup size (`min >= 8 && max <= 32 && subgroup_arithmetic`, e.g. Intel UHD 620).
+    DynamicSubgroup,
+    /// Portable non-subgroup fallback using shared-memory tree reductions.
+    PortableFallback,
+}
+
+fn wgsl_rms_norm_impl(residual: bool, subgroups: bool, vec4: bool) -> String {
+    let elem_ty = if vec4 { "vec4<f32>" } else { "f32" };
+    let res_binding = if residual {
+        "@group(0) @binding(1) var<storage, read> Res: array<ELEM>;\n@group(0) @binding(2) var<storage, read> W: array<ELEM>;\n@group(0) @binding(3) var<storage, read_write> Out: array<ELEM>;"
+            .replace("ELEM", elem_ty)
+    } else {
+        "@group(0) @binding(1) var<storage, read> W: array<ELEM>;\n@group(0) @binding(2) var<storage, read_write> Out: array<ELEM>;"
+            .replace("ELEM", elem_ty)
+    };
+    let x_access = if residual { "read_write" } else { "read" };
+    let count_expr = if vec4 { "pc.d >> 2u" } else { "pc.d" };
+    let sq_expr = if vec4 { "dot(v, v)" } else { "v * v" };
+    let load_v = if residual {
+        "let v = X[base + i] + Res[base + i];\n        X[base + i] = v;"
+    } else {
+        "let v = X[base + i];"
+    };
+
+    if subgroups {
+        format!(
+            r#"
+struct Pc {{
+    m: u32,
+    d: u32,
+    eps: f32,
+    w_offset: f32,
+}}
+var<immediate> pc: Pc;
+
+@group(0) @binding(0) var<storage, {x_access}> X: array<{elem_ty}>;
+{res_binding}
+
+var<workgroup> smem_sg: array<f32, 32>;
+var<workgroup> smem_inv_rms: f32;
+
+@compute @workgroup_size(128, 1, 1)
+fn main(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(subgroup_size) sg_size: u32,
+    @builtin(subgroup_invocation_id) sg_lane: u32,
+) {{
+    let tid = lid.x;
+    let row = wid.x;
+    if (row >= pc.m) {{
+        return;
+    }}
+    let count = {count_expr};
+    let base = row * count;
+    var s2: f32 = 0.0;
+    for (var i = tid; i < count; i = i + 128u) {{
+        {load_v}
+        s2 = s2 + {sq_expr};
+    }}
+    let sg_sum = subgroupAdd(s2);
+    if (sg_lane == 0u) {{
+        smem_sg[tid / sg_size] = sg_sum;
+    }}
+    workgroupBarrier();
+
+    if (tid == 0u) {{
+        let num_sgs = 128u / sg_size;
+        var tot: f32 = 0.0;
+        for (var s = 0u; s < num_sgs; s = s + 1u) {{
+            tot = tot + smem_sg[s];
+        }}
+        smem_inv_rms = inverseSqrt(tot / f32(pc.d) + pc.eps);
+    }}
+    workgroupBarrier();
+
+    let inv_rms = smem_inv_rms;
+    for (var i = tid; i < count; i = i + 128u) {{
+        Out[base + i] = X[base + i] * inv_rms * (W[i] + pc.w_offset);
+    }}
+}}
+"#
+        )
+    } else {
+        format!(
+            r#"
+struct Pc {{
+    m: u32,
+    d: u32,
+    eps: f32,
+    w_offset: f32,
+}}
+var<immediate> pc: Pc;
+
+@group(0) @binding(0) var<storage, {x_access}> X: array<{elem_ty}>;
+{res_binding}
+
+var<workgroup> smem: array<f32, 256>;
+
+@compute @workgroup_size(256, 1, 1)
+fn main(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {{
+    let tid = lid.x;
+    let row = wid.x;
+    if (row >= pc.m) {{
+        return;
+    }}
+    let count = {count_expr};
+    let base = row * count;
+    var s2: f32 = 0.0;
+    for (var i = tid; i < count; i = i + 256u) {{
+        {load_v}
+        s2 = s2 + {sq_expr};
+    }}
+    smem[tid] = s2;
+    workgroupBarrier();
+
+    for (var s = 128u; s > 0u; s = s >> 1u) {{
+        if (tid < s) {{
+            smem[tid] = smem[tid] + smem[tid + s];
+        }}
+        workgroupBarrier();
+    }}
+
+    let inv_rms = inverseSqrt(smem[0] / f32(pc.d) + pc.eps);
+    for (var i = tid; i < count; i = i + 256u) {{
+        Out[base + i] = X[base + i] * inv_rms * (W[i] + pc.w_offset);
+    }}
+}}
+"#
+        )
+    }
+}
+
 /// RMSNorm across `[M, D]` (`Out[r, c] = X[r, c] * rsqrt(mean(X[r]^2) + eps) * (W[c] + w_offset)`).
 /// Bindings: `0: X (f32)`, `1: W (f32)`, `2: Out (f32)`.
-/// Dispatch: `(M, 1, 1)`, `@workgroup_size(256, 1, 1)`.
+/// Dispatch: `(M, 1, 1)`.
 pub fn wgsl_rms_norm() -> &'static str {
     r#"
 struct Pc {
@@ -183,9 +322,14 @@ fn main(
 "#
 }
 
+/// Configurable RMSNorm kernel supporting `subgroupAdd` and `vec4<f32>` 128-bit loads/stores.
+pub fn wgsl_rms_norm_opt(subgroups: bool, vec4: bool) -> String {
+    wgsl_rms_norm_impl(false, subgroups, vec4)
+}
+
 /// Fused Residual Add + RMSNorm: `X_inout[r, c] += Res[r, c]; Out[r, c] = rms_norm(X_inout, W)`.
 /// Bindings: `0: X_inout (f32)`, `1: Res (f32)`, `2: W (f32)`, `3: Out (f32)`.
-/// Dispatch: `(M, 1, 1)`, `@workgroup_size(256, 1, 1)`.
+/// Dispatch: `(M, 1, 1)`.
 pub fn wgsl_residual_rms_norm() -> &'static str {
     r#"
 struct Pc {
@@ -236,6 +380,11 @@ fn main(
     }
 }
 "#
+}
+
+/// Configurable Residual Add + RMSNorm kernel supporting `subgroupAdd` and `vec4<f32>`.
+pub fn wgsl_residual_rms_norm_opt(subgroups: bool, vec4: bool) -> String {
+    wgsl_rms_norm_impl(true, subgroups, vec4)
 }
 
 /// Rotary Position Embedding (in-place on `[M, H * D_h]`, supports NeoX & Interleaved pairs).
@@ -371,47 +520,21 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 /// Single-pass online-softmax GQA Decode Attention (`M = 1`) and FlashAttention Prefill (`M >= 1`).
 /// Bindings: `0: Q [M, H_q * D_h] (f32)`, `1: K_cache`, `2: V_cache`, `3: Out [M, H_q * D_h] (f32)`.
-/// Dispatch: `(h_q, m, 1)`, `@workgroup_size(64, 1, 1)`.
+/// Dispatch: `(h_q, m, 1)`.
 /// Supports `D_h <= 256`, `F16` (`u32` packed) or `F32` KV cache, `sliding_window`, `softcap`, causal masking!
-pub fn wgsl_attention_online_softmax(is_f16_kv: bool) -> String {
-    let kv_read = if is_f16_kv {
-        r#"
-@group(0) @binding(1) var<storage, read> K_cache: array<u32>;
-@group(0) @binding(2) var<storage, read> V_cache: array<u32>;
-
-fn load_kv_k(h: u32, t: u32, d: u32) -> f32 {
-    let hd2 = pc.head_dim >> 1u;
-    let idx = (h * pc.max_seq + t) * hd2 + (d >> 1u);
-    let p = unpack2x16float(K_cache[idx]);
-    return select(p.x, p.y, (d & 1u) != 0u);
-}
-
-fn load_kv_v(h: u32, t: u32, d: u32) -> f32 {
-    let hd2 = pc.head_dim >> 1u;
-    let idx = (h * pc.max_seq + t) * hd2 + (d >> 1u);
-    let p = unpack2x16float(V_cache[idx]);
-    return select(p.x, p.y, (d & 1u) != 0u);
-}
-"#
-    } else {
-        r#"
-@group(0) @binding(1) var<storage, read> K_cache: array<f32>;
-@group(0) @binding(2) var<storage, read> V_cache: array<f32>;
-
-fn load_kv_k(h: u32, t: u32, d: u32) -> f32 {
-    return K_cache[(h * pc.max_seq + t) * pc.head_dim + d];
-}
-
-fn load_kv_v(h: u32, t: u32, d: u32) -> f32 {
-    return V_cache[(h * pc.max_seq + t) * pc.head_dim + d];
-}
-"#
-    };
-
-    let mut s = String::new();
-    let _ = writeln!(
-        s,
-        r#"
+pub fn wgsl_attention_online_softmax(
+    is_f16_kv: bool,
+    sg_mode: AttnSubgroupMode,
+    is_decode: bool,
+) -> String {
+    match sg_mode {
+        AttnSubgroupMode::FixedWave32 => {
+            let wg_size: u32 = if is_decode { 256 } else { 128 };
+            let num_warps: u32 = wg_size / 32;
+            let smem_out_len = num_warps * 256;
+            if is_f16_kv {
+                format!(
+                    r#"
 struct Pc {{
     m: u32,
     h_q: u32,
@@ -426,12 +549,15 @@ struct Pc {{
 var<immediate> pc: Pc;
 
 @group(0) @binding(0) var<storage, read> Q: array<f32>;
-{kv_read}
+@group(0) @binding(1) var<storage, read> K_cache: array<u32>;
+@group(0) @binding(2) var<storage, read> V_cache: array<u32>;
 @group(0) @binding(3) var<storage, read_write> Out: array<f32>;
 
-var<workgroup> smem_qk: array<f32, 64>;
+var<workgroup> smem_m: array<f32, {num_warps}>;
+var<workgroup> smem_l: array<f32, {num_warps}>;
+var<workgroup> smem_out: array<f32, {smem_out_len}>;
 
-@compute @workgroup_size(64, 1, 1)
+@compute @workgroup_size({wg_size}, 1, 1)
 fn main(
     @builtin(local_invocation_id) lid: vec3<u32>,
     @builtin(workgroup_id) wid: vec3<u32>,
@@ -443,6 +569,9 @@ fn main(
         return;
     }}
 
+    let warp = tid >> 5u;
+    let lane = tid & 31u;
+    let half_dim = pc.head_dim >> 1u;
     let ratio = pc.h_q / pc.h_kv;
     let kv_head = q_head / ratio;
     let kv_end = pc.kv_start_pos + q_row + 1u;
@@ -452,41 +581,688 @@ fn main(
     }}
 
     let q_base = (q_row * pc.h_q + q_head) * pc.head_dim;
-    var q_reg = vec4<f32>(0.0);
-    if (tid < pc.head_dim) {{ q_reg.x = Q[q_base + tid]; }}
-    if (tid + 64u < pc.head_dim) {{ q_reg.y = Q[q_base + tid + 64u]; }}
-    if (tid + 128u < pc.head_dim) {{ q_reg.z = Q[q_base + tid + 128u]; }}
-    if (tid + 192u < pc.head_dim) {{ q_reg.w = Q[q_base + tid + 192u]; }}
+    var q0 = vec2<f32>(0.0);
+    var q1 = vec2<f32>(0.0);
+    var q2 = vec2<f32>(0.0);
+    var q3 = vec2<f32>(0.0);
+    if (lane < half_dim) {{
+        let d = q_base + lane * 2u;
+        q0 = vec2<f32>(Q[d], Q[d + 1u]);
+    }}
+    if (half_dim > 32u && lane + 32u < half_dim) {{
+        let d = q_base + (lane + 32u) * 2u;
+        q1 = vec2<f32>(Q[d], Q[d + 1u]);
+    }}
+    if (half_dim > 64u && lane + 64u < half_dim) {{
+        let d = q_base + (lane + 64u) * 2u;
+        q2 = vec2<f32>(Q[d], Q[d + 1u]);
+    }}
+    if (half_dim > 96u && lane + 96u < half_dim) {{
+        let d = q_base + (lane + 96u) * 2u;
+        q3 = vec2<f32>(Q[d], Q[d + 1u]);
+    }}
+
+    var m_w: f32 = -1.0e30;
+    var l_w: f32 = 0.0;
+    var acc0 = vec2<f32>(0.0);
+    var acc1 = vec2<f32>(0.0);
+    var acc2 = vec2<f32>(0.0);
+    var acc3 = vec2<f32>(0.0);
+
+    for (var t = kv_begin + warp; t < kv_end; t = t + {num_warps}u) {{
+        let kv_row = (kv_head * pc.max_seq + t) * half_dim;
+        var dot: f32 = 0.0;
+        if (lane < half_dim) {{
+            let kp = unpack2x16float(K_cache[kv_row + lane]);
+            dot = dot + q0.x * kp.x + q0.y * kp.y;
+        }}
+        if (half_dim > 32u && lane + 32u < half_dim) {{
+            let kp = unpack2x16float(K_cache[kv_row + lane + 32u]);
+            dot = dot + q1.x * kp.x + q1.y * kp.y;
+        }}
+        if (half_dim > 64u && lane + 64u < half_dim) {{
+            let kp = unpack2x16float(K_cache[kv_row + lane + 64u]);
+            dot = dot + q2.x * kp.x + q2.y * kp.y;
+        }}
+        if (half_dim > 96u && lane + 96u < half_dim) {{
+            let kp = unpack2x16float(K_cache[kv_row + lane + 96u]);
+            dot = dot + q3.x * kp.x + q3.y * kp.y;
+        }}
+
+        var score = subgroupAdd(dot) * pc.scale;
+        if (pc.softcap > 0.0) {{
+            score = pc.softcap * tanh(score / pc.softcap);
+        }}
+
+        let m_new = max(m_w, score);
+        let alpha = exp(m_w - m_new);
+        let p = exp(score - m_new);
+        l_w = l_w * alpha + p;
+        m_w = m_new;
+
+        if (lane < half_dim) {{
+            let vp = unpack2x16float(V_cache[kv_row + lane]);
+            acc0 = acc0 * alpha + p * vp;
+        }}
+        if (half_dim > 32u && lane + 32u < half_dim) {{
+            let vp = unpack2x16float(V_cache[kv_row + lane + 32u]);
+            acc1 = acc1 * alpha + p * vp;
+        }}
+        if (half_dim > 64u && lane + 64u < half_dim) {{
+            let vp = unpack2x16float(V_cache[kv_row + lane + 64u]);
+            acc2 = acc2 * alpha + p * vp;
+        }}
+        if (half_dim > 96u && lane + 96u < half_dim) {{
+            let vp = unpack2x16float(V_cache[kv_row + lane + 96u]);
+            acc3 = acc3 * alpha + p * vp;
+        }}
+    }}
+
+    if (lane == 0u) {{
+        smem_m[warp] = m_w;
+        smem_l[warp] = l_w;
+    }}
+    let sm_base = warp * 256u;
+    if (lane < half_dim) {{
+        let idx = sm_base + lane * 2u;
+        smem_out[idx] = acc0.x;
+        smem_out[idx + 1u] = acc0.y;
+    }}
+    if (half_dim > 32u && lane + 32u < half_dim) {{
+        let idx = sm_base + (lane + 32u) * 2u;
+        smem_out[idx] = acc1.x;
+        smem_out[idx + 1u] = acc1.y;
+    }}
+    if (half_dim > 64u && lane + 64u < half_dim) {{
+        let idx = sm_base + (lane + 64u) * 2u;
+        smem_out[idx] = acc2.x;
+        smem_out[idx + 1u] = acc2.y;
+    }}
+    if (half_dim > 96u && lane + 96u < half_dim) {{
+        let idx = sm_base + (lane + 96u) * 2u;
+        smem_out[idx] = acc3.x;
+        smem_out[idx + 1u] = acc3.y;
+    }}
+    workgroupBarrier();
+
+    if (warp == 0u) {{
+        var m_glob: f32 = -1.0e30;
+        for (var w = 0u; w < {num_warps}u; w = w + 1u) {{
+            if (smem_l[w] > 0.0) {{
+                m_glob = max(m_glob, smem_m[w]);
+            }}
+        }}
+        var l_glob: f32 = 0.0;
+        var o0 = vec2<f32>(0.0);
+        var o1 = vec2<f32>(0.0);
+        var o2 = vec2<f32>(0.0);
+        var o3 = vec2<f32>(0.0);
+        for (var w = 0u; w < {num_warps}u; w = w + 1u) {{
+            let lw = smem_l[w];
+            if (lw > 0.0) {{
+                let sw = exp(smem_m[w] - m_glob);
+                l_glob = l_glob + lw * sw;
+                let sb = w * 256u;
+                if (lane < half_dim) {{
+                    let idx = sb + lane * 2u;
+                    o0 = o0 + sw * vec2<f32>(smem_out[idx], smem_out[idx + 1u]);
+                }}
+                if (half_dim > 32u && lane + 32u < half_dim) {{
+                    let idx = sb + (lane + 32u) * 2u;
+                    o1 = o1 + sw * vec2<f32>(smem_out[idx], smem_out[idx + 1u]);
+                }}
+                if (half_dim > 64u && lane + 64u < half_dim) {{
+                    let idx = sb + (lane + 64u) * 2u;
+                    o2 = o2 + sw * vec2<f32>(smem_out[idx], smem_out[idx + 1u]);
+                }}
+                if (half_dim > 96u && lane + 96u < half_dim) {{
+                    let idx = sb + (lane + 96u) * 2u;
+                    o3 = o3 + sw * vec2<f32>(smem_out[idx], smem_out[idx + 1u]);
+                }}
+            }}
+        }}
+        let inv_l = select(0.0, 1.0 / l_glob, l_glob > 0.0);
+        if (lane < half_dim) {{
+            let d = q_base + lane * 2u;
+            Out[d] = o0.x * inv_l;
+            Out[d + 1u] = o0.y * inv_l;
+        }}
+        if (half_dim > 32u && lane + 32u < half_dim) {{
+            let d = q_base + (lane + 32u) * 2u;
+            Out[d] = o1.x * inv_l;
+            Out[d + 1u] = o1.y * inv_l;
+        }}
+        if (half_dim > 64u && lane + 64u < half_dim) {{
+            let d = q_base + (lane + 64u) * 2u;
+            Out[d] = o2.x * inv_l;
+            Out[d + 1u] = o2.y * inv_l;
+        }}
+        if (half_dim > 96u && lane + 96u < half_dim) {{
+            let d = q_base + (lane + 96u) * 2u;
+            Out[d] = o3.x * inv_l;
+            Out[d + 1u] = o3.y * inv_l;
+        }}
+    }}
+}}
+"#
+                )
+            } else {
+                format!(
+                    r#"
+struct Pc {{
+    m: u32,
+    h_q: u32,
+    h_kv: u32,
+    head_dim: u32,
+    max_seq: u32,
+    kv_start_pos: u32,
+    sliding_window: u32,
+    scale: f32,
+    softcap: f32,
+}}
+var<immediate> pc: Pc;
+
+@group(0) @binding(0) var<storage, read> Q: array<f32>;
+@group(0) @binding(1) var<storage, read> K_cache: array<f32>;
+@group(0) @binding(2) var<storage, read> V_cache: array<f32>;
+@group(0) @binding(3) var<storage, read_write> Out: array<f32>;
+
+var<workgroup> smem_m: array<f32, {num_warps}>;
+var<workgroup> smem_l: array<f32, {num_warps}>;
+var<workgroup> smem_out: array<f32, {smem_out_len}>;
+
+@compute @workgroup_size({wg_size}, 1, 1)
+fn main(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {{
+    let tid = lid.x;
+    let q_head = wid.x;
+    let q_row = wid.y;
+    if (q_head >= pc.h_q || q_row >= pc.m) {{
+        return;
+    }}
+
+    let warp = tid >> 5u;
+    let lane = tid & 31u;
+    let hd = pc.head_dim;
+    let ratio = pc.h_q / pc.h_kv;
+    let kv_head = q_head / ratio;
+    let kv_end = pc.kv_start_pos + q_row + 1u;
+    var kv_begin: u32 = 0u;
+    if (pc.sliding_window > 0u && kv_end > pc.sliding_window) {{
+        kv_begin = kv_end - pc.sliding_window;
+    }}
+
+    let q_base = (q_row * pc.h_q + q_head) * hd;
+    var q0: f32 = 0.0; var q1: f32 = 0.0; var q2: f32 = 0.0; var q3: f32 = 0.0;
+    var q4: f32 = 0.0; var q5: f32 = 0.0; var q6: f32 = 0.0; var q7: f32 = 0.0;
+    if (lane < hd) {{ q0 = Q[q_base + lane]; }}
+    if (lane + 32u < hd) {{ q1 = Q[q_base + lane + 32u]; }}
+    if (hd > 64u) {{
+        if (lane + 64u < hd) {{ q2 = Q[q_base + lane + 64u]; }}
+        if (lane + 96u < hd) {{ q3 = Q[q_base + lane + 96u]; }}
+    }}
+    if (hd > 128u) {{
+        if (lane + 128u < hd) {{ q4 = Q[q_base + lane + 128u]; }}
+        if (lane + 160u < hd) {{ q5 = Q[q_base + lane + 160u]; }}
+        if (lane + 192u < hd) {{ q6 = Q[q_base + lane + 192u]; }}
+        if (lane + 224u < hd) {{ q7 = Q[q_base + lane + 224u]; }}
+    }}
+
+    var m_w: f32 = -1.0e30;
+    var l_w: f32 = 0.0;
+    var a0: f32 = 0.0; var a1: f32 = 0.0; var a2: f32 = 0.0; var a3: f32 = 0.0;
+    var a4: f32 = 0.0; var a5: f32 = 0.0; var a6: f32 = 0.0; var a7: f32 = 0.0;
+
+    for (var t = kv_begin + warp; t < kv_end; t = t + {num_warps}u) {{
+        let kv_row = (kv_head * pc.max_seq + t) * hd;
+        var dot: f32 = 0.0;
+        if (lane < hd) {{ dot = dot + q0 * K_cache[kv_row + lane]; }}
+        if (lane + 32u < hd) {{ dot = dot + q1 * K_cache[kv_row + lane + 32u]; }}
+        if (hd > 64u) {{
+            if (lane + 64u < hd) {{ dot = dot + q2 * K_cache[kv_row + lane + 64u]; }}
+            if (lane + 96u < hd) {{ dot = dot + q3 * K_cache[kv_row + lane + 96u]; }}
+        }}
+        if (hd > 128u) {{
+            if (lane + 128u < hd) {{ dot = dot + q4 * K_cache[kv_row + lane + 128u]; }}
+            if (lane + 160u < hd) {{ dot = dot + q5 * K_cache[kv_row + lane + 160u]; }}
+            if (lane + 192u < hd) {{ dot = dot + q6 * K_cache[kv_row + lane + 192u]; }}
+            if (lane + 224u < hd) {{ dot = dot + q7 * K_cache[kv_row + lane + 224u]; }}
+        }}
+
+        var score = subgroupAdd(dot) * pc.scale;
+        if (pc.softcap > 0.0) {{
+            score = pc.softcap * tanh(score / pc.softcap);
+        }}
+
+        let m_new = max(m_w, score);
+        let alpha = exp(m_w - m_new);
+        let p = exp(score - m_new);
+        l_w = l_w * alpha + p;
+        m_w = m_new;
+
+        if (lane < hd) {{ a0 = a0 * alpha + p * V_cache[kv_row + lane]; }}
+        if (lane + 32u < hd) {{ a1 = a1 * alpha + p * V_cache[kv_row + lane + 32u]; }}
+        if (hd > 64u) {{
+            if (lane + 64u < hd) {{ a2 = a2 * alpha + p * V_cache[kv_row + lane + 64u]; }}
+            if (lane + 96u < hd) {{ a3 = a3 * alpha + p * V_cache[kv_row + lane + 96u]; }}
+        }}
+        if (hd > 128u) {{
+            if (lane + 128u < hd) {{ a4 = a4 * alpha + p * V_cache[kv_row + lane + 128u]; }}
+            if (lane + 160u < hd) {{ a5 = a5 * alpha + p * V_cache[kv_row + lane + 160u]; }}
+            if (lane + 192u < hd) {{ a6 = a6 * alpha + p * V_cache[kv_row + lane + 192u]; }}
+            if (lane + 224u < hd) {{ a7 = a7 * alpha + p * V_cache[kv_row + lane + 224u]; }}
+        }}
+    }}
+
+    if (lane == 0u) {{
+        smem_m[warp] = m_w;
+        smem_l[warp] = l_w;
+    }}
+    let sm_base = warp * 256u;
+    if (lane < hd) {{ smem_out[sm_base + lane] = a0; }}
+    if (lane + 32u < hd) {{ smem_out[sm_base + lane + 32u] = a1; }}
+    if (hd > 64u) {{
+        if (lane + 64u < hd) {{ smem_out[sm_base + lane + 64u] = a2; }}
+        if (lane + 96u < hd) {{ smem_out[sm_base + lane + 96u] = a3; }}
+    }}
+    if (hd > 128u) {{
+        if (lane + 128u < hd) {{ smem_out[sm_base + lane + 128u] = a4; }}
+        if (lane + 160u < hd) {{ smem_out[sm_base + lane + 160u] = a5; }}
+        if (lane + 192u < hd) {{ smem_out[sm_base + lane + 192u] = a6; }}
+        if (lane + 224u < hd) {{ smem_out[sm_base + lane + 224u] = a7; }}
+    }}
+    workgroupBarrier();
+
+    if (warp == 0u) {{
+        var m_glob: f32 = -1.0e30;
+        for (var w = 0u; w < {num_warps}u; w = w + 1u) {{
+            if (smem_l[w] > 0.0) {{
+                m_glob = max(m_glob, smem_m[w]);
+            }}
+        }}
+        var l_glob: f32 = 0.0;
+        var o0: f32 = 0.0; var o1: f32 = 0.0; var o2: f32 = 0.0; var o3: f32 = 0.0;
+        var o4: f32 = 0.0; var o5: f32 = 0.0; var o6: f32 = 0.0; var o7: f32 = 0.0;
+        for (var w = 0u; w < {num_warps}u; w = w + 1u) {{
+            let lw = smem_l[w];
+            if (lw > 0.0) {{
+                let sw = exp(smem_m[w] - m_glob);
+                l_glob = l_glob + lw * sw;
+                let sb = w * 256u;
+                if (lane < hd) {{ o0 = o0 + sw * smem_out[sb + lane]; }}
+                if (lane + 32u < hd) {{ o1 = o1 + sw * smem_out[sb + lane + 32u]; }}
+                if (hd > 64u) {{
+                    if (lane + 64u < hd) {{ o2 = o2 + sw * smem_out[sb + lane + 64u]; }}
+                    if (lane + 96u < hd) {{ o3 = o3 + sw * smem_out[sb + lane + 96u]; }}
+                }}
+                if (hd > 128u) {{
+                    if (lane + 128u < hd) {{ o4 = o4 + sw * smem_out[sb + lane + 128u]; }}
+                    if (lane + 160u < hd) {{ o5 = o5 + sw * smem_out[sb + lane + 160u]; }}
+                    if (lane + 192u < hd) {{ o6 = o6 + sw * smem_out[sb + lane + 192u]; }}
+                    if (lane + 224u < hd) {{ o7 = o7 + sw * smem_out[sb + lane + 224u]; }}
+                }}
+            }}
+        }}
+        let inv_l = select(0.0, 1.0 / l_glob, l_glob > 0.0);
+        if (lane < hd) {{ Out[q_base + lane] = o0 * inv_l; }}
+        if (lane + 32u < hd) {{ Out[q_base + lane + 32u] = o1 * inv_l; }}
+        if (hd > 64u) {{
+            if (lane + 64u < hd) {{ Out[q_base + lane + 64u] = o2 * inv_l; }}
+            if (lane + 96u < hd) {{ Out[q_base + lane + 96u] = o3 * inv_l; }}
+        }}
+        if (hd > 128u) {{
+            if (lane + 128u < hd) {{ Out[q_base + lane + 128u] = o4 * inv_l; }}
+            if (lane + 160u < hd) {{ Out[q_base + lane + 160u] = o5 * inv_l; }}
+            if (lane + 192u < hd) {{ Out[q_base + lane + 192u] = o6 * inv_l; }}
+            if (lane + 224u < hd) {{ Out[q_base + lane + 224u] = o7 * inv_l; }}
+        }}
+    }}
+}}
+"#
+                )
+            }
+        }
+        AttnSubgroupMode::DynamicSubgroup => {
+            if is_f16_kv {
+                r#"
+struct Pc {
+    m: u32,
+    h_q: u32,
+    h_kv: u32,
+    head_dim: u32,
+    max_seq: u32,
+    kv_start_pos: u32,
+    sliding_window: u32,
+    scale: f32,
+    softcap: f32,
+}
+var<immediate> pc: Pc;
+
+@group(0) @binding(0) var<storage, read> Q: array<f32>;
+@group(0) @binding(1) var<storage, read> K_cache: array<u32>;
+@group(0) @binding(2) var<storage, read> V_cache: array<u32>;
+@group(0) @binding(3) var<storage, read_write> Out: array<f32>;
+
+var<workgroup> smem_q: array<f32, 256>;
+var<workgroup> smem_m: array<f32, 8>;
+var<workgroup> smem_l: array<f32, 8>;
+var<workgroup> smem_out: array<f32, 2048>;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(subgroup_size) sg_size: u32,
+    @builtin(subgroup_invocation_id) sg_lane: u32,
+) {
+    let tid = lid.x;
+    let q_head = wid.x;
+    let q_row = wid.y;
+    if (q_head >= pc.h_q || q_row >= pc.m) {
+        return;
+    }
+
+    let half_dim = pc.head_dim >> 1u;
+    let ratio = pc.h_q / pc.h_kv;
+    let kv_head = q_head / ratio;
+    let kv_end = pc.kv_start_pos + q_row + 1u;
+    var kv_begin: u32 = 0u;
+    if (pc.sliding_window > 0u && kv_end > pc.sliding_window) {
+        kv_begin = kv_end - pc.sliding_window;
+    }
+
+    let q_base = (q_row * pc.h_q + q_head) * pc.head_dim;
+    for (var d = tid; d < pc.head_dim; d = d + 64u) {
+        smem_q[d] = Q[q_base + d];
+    }
+    workgroupBarrier();
+
+    let sg_id = tid / sg_size;
+    let num_sgs = 64u / sg_size;
+
+    var m_sg: f32 = -1.0e30;
+    var l_sg: f32 = 0.0;
+    var acc = array<vec2<f32>, 16>();
+
+    for (var t = kv_begin + sg_id; t < kv_end; t = t + num_sgs) {
+        let kv_row = (kv_head * pc.max_seq + t) * half_dim;
+        var dot: f32 = 0.0;
+        for (var i = 0u; i < 16u; i = i + 1u) {
+            let dp = sg_lane + i * sg_size;
+            if (dp >= half_dim) { break; }
+            let kp = unpack2x16float(K_cache[kv_row + dp]);
+            dot = dot + smem_q[dp * 2u] * kp.x + smem_q[dp * 2u + 1u] * kp.y;
+        }
+        var score = subgroupAdd(dot) * pc.scale;
+        if (pc.softcap > 0.0) {
+            score = pc.softcap * tanh(score / pc.softcap);
+        }
+        let m_new = max(m_sg, score);
+        let alpha = exp(m_sg - m_new);
+        let p = exp(score - m_new);
+        l_sg = l_sg * alpha + p;
+        m_sg = m_new;
+
+        for (var i = 0u; i < 16u; i = i + 1u) {
+            let dp = sg_lane + i * sg_size;
+            if (dp >= half_dim) { break; }
+            let vp = unpack2x16float(V_cache[kv_row + dp]);
+            acc[i] = acc[i] * alpha + p * vp;
+        }
+    }
+
+    if (sg_lane == 0u) {
+        smem_m[sg_id] = m_sg;
+        smem_l[sg_id] = l_sg;
+    }
+    let sm_base = sg_id * 256u;
+    for (var i = 0u; i < 16u; i = i + 1u) {
+        let dp = sg_lane + i * sg_size;
+        if (dp >= half_dim) { break; }
+        smem_out[sm_base + dp * 2u] = acc[i].x;
+        smem_out[sm_base + dp * 2u + 1u] = acc[i].y;
+    }
+    workgroupBarrier();
+
+    var m_glob: f32 = -1.0e30;
+    for (var s = 0u; s < num_sgs; s = s + 1u) {
+        if (smem_l[s] > 0.0) {
+            m_glob = max(m_glob, smem_m[s]);
+        }
+    }
+    var l_glob: f32 = 0.0;
+    for (var s = 0u; s < num_sgs; s = s + 1u) {
+        let ls = smem_l[s];
+        if (ls > 0.0) {
+            l_glob = l_glob + ls * exp(smem_m[s] - m_glob);
+        }
+    }
+    let inv_l = select(0.0, 1.0 / l_glob, l_glob > 0.0);
+    for (var d = tid; d < pc.head_dim; d = d + 64u) {
+        var o: f32 = 0.0;
+        for (var s = 0u; s < num_sgs; s = s + 1u) {
+            if (smem_l[s] > 0.0) {
+                o = o + exp(smem_m[s] - m_glob) * smem_out[s * 256u + d];
+            }
+        }
+        Out[q_base + d] = o * inv_l;
+    }
+}
+"#
+                .to_owned()
+            } else {
+                r#"
+struct Pc {
+    m: u32,
+    h_q: u32,
+    h_kv: u32,
+    head_dim: u32,
+    max_seq: u32,
+    kv_start_pos: u32,
+    sliding_window: u32,
+    scale: f32,
+    softcap: f32,
+}
+var<immediate> pc: Pc;
+
+@group(0) @binding(0) var<storage, read> Q: array<f32>;
+@group(0) @binding(1) var<storage, read> K_cache: array<f32>;
+@group(0) @binding(2) var<storage, read> V_cache: array<f32>;
+@group(0) @binding(3) var<storage, read_write> Out: array<f32>;
+
+var<workgroup> smem_q: array<f32, 256>;
+var<workgroup> smem_m: array<f32, 8>;
+var<workgroup> smem_l: array<f32, 8>;
+var<workgroup> smem_out: array<f32, 2048>;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(subgroup_size) sg_size: u32,
+    @builtin(subgroup_invocation_id) sg_lane: u32,
+) {
+    let tid = lid.x;
+    let q_head = wid.x;
+    let q_row = wid.y;
+    if (q_head >= pc.h_q || q_row >= pc.m) {
+        return;
+    }
+
+    let hd = pc.head_dim;
+    let ratio = pc.h_q / pc.h_kv;
+    let kv_head = q_head / ratio;
+    let kv_end = pc.kv_start_pos + q_row + 1u;
+    var kv_begin: u32 = 0u;
+    if (pc.sliding_window > 0u && kv_end > pc.sliding_window) {
+        kv_begin = kv_end - pc.sliding_window;
+    }
+
+    let q_base = (q_row * pc.h_q + q_head) * hd;
+    for (var d = tid; d < hd; d = d + 64u) {
+        smem_q[d] = Q[q_base + d];
+    }
+    workgroupBarrier();
+
+    let sg_id = tid / sg_size;
+    let num_sgs = 64u / sg_size;
+
+    var m_sg: f32 = -1.0e30;
+    var l_sg: f32 = 0.0;
+    var acc = array<f32, 32>();
+
+    for (var t = kv_begin + sg_id; t < kv_end; t = t + num_sgs) {
+        let kv_row = (kv_head * pc.max_seq + t) * hd;
+        var dot: f32 = 0.0;
+        for (var i = 0u; i < 32u; i = i + 1u) {
+            let d = sg_lane + i * sg_size;
+            if (d >= hd) { break; }
+            dot = dot + smem_q[d] * K_cache[kv_row + d];
+        }
+        var score = subgroupAdd(dot) * pc.scale;
+        if (pc.softcap > 0.0) {
+            score = pc.softcap * tanh(score / pc.softcap);
+        }
+        let m_new = max(m_sg, score);
+        let alpha = exp(m_sg - m_new);
+        let p = exp(score - m_new);
+        l_sg = l_sg * alpha + p;
+        m_sg = m_new;
+
+        for (var i = 0u; i < 32u; i = i + 1u) {
+            let d = sg_lane + i * sg_size;
+            if (d >= hd) { break; }
+            acc[i] = acc[i] * alpha + p * V_cache[kv_row + d];
+        }
+    }
+
+    if (sg_lane == 0u) {
+        smem_m[sg_id] = m_sg;
+        smem_l[sg_id] = l_sg;
+    }
+    let sm_base = sg_id * 256u;
+    for (var i = 0u; i < 32u; i = i + 1u) {
+        let d = sg_lane + i * sg_size;
+        if (d >= hd) { break; }
+        smem_out[sm_base + d] = acc[i];
+    }
+    workgroupBarrier();
+
+    var m_glob: f32 = -1.0e30;
+    for (var s = 0u; s < num_sgs; s = s + 1u) {
+        if (smem_l[s] > 0.0) {
+            m_glob = max(m_glob, smem_m[s]);
+        }
+    }
+    var l_glob: f32 = 0.0;
+    for (var s = 0u; s < num_sgs; s = s + 1u) {
+        let ls = smem_l[s];
+        if (ls > 0.0) {
+            l_glob = l_glob + ls * exp(smem_m[s] - m_glob);
+        }
+    }
+    let inv_l = select(0.0, 1.0 / l_glob, l_glob > 0.0);
+    for (var d = tid; d < hd; d = d + 64u) {
+        var o: f32 = 0.0;
+        for (var s = 0u; s < num_sgs; s = s + 1u) {
+            if (smem_l[s] > 0.0) {
+                o = o + exp(smem_m[s] - m_glob) * smem_out[s * 256u + d];
+            }
+        }
+        Out[q_base + d] = o * inv_l;
+    }
+}
+"#
+                .to_owned()
+            }
+        }
+        AttnSubgroupMode::PortableFallback => {
+            if is_f16_kv {
+                r#"
+struct Pc {
+    m: u32,
+    h_q: u32,
+    h_kv: u32,
+    head_dim: u32,
+    max_seq: u32,
+    kv_start_pos: u32,
+    sliding_window: u32,
+    scale: f32,
+    softcap: f32,
+}
+var<immediate> pc: Pc;
+
+@group(0) @binding(0) var<storage, read> Q: array<f32>;
+@group(0) @binding(1) var<storage, read> K_cache: array<u32>;
+@group(0) @binding(2) var<storage, read> V_cache: array<u32>;
+@group(0) @binding(3) var<storage, read_write> Out: array<f32>;
+
+var<workgroup> smem_qk: array<f32, 64>;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
+    let tid = lid.x;
+    let q_head = wid.x;
+    let q_row = wid.y;
+    if (q_head >= pc.h_q || q_row >= pc.m) {
+        return;
+    }
+
+    let half_dim = pc.head_dim >> 1u;
+    let ratio = pc.h_q / pc.h_kv;
+    let kv_head = q_head / ratio;
+    let kv_end = pc.kv_start_pos + q_row + 1u;
+    var kv_begin: u32 = 0u;
+    if (pc.sliding_window > 0u && kv_end > pc.sliding_window) {
+        kv_begin = kv_end - pc.sliding_window;
+    }
+
+    let q_base = (q_row * pc.h_q + q_head) * pc.head_dim;
+    var q0 = vec2<f32>(0.0);
+    var q1 = vec2<f32>(0.0);
+    if (tid < half_dim) { q0 = vec2<f32>(Q[q_base + tid * 2u], Q[q_base + tid * 2u + 1u]); }
+    if (tid + 64u < half_dim) { q1 = vec2<f32>(Q[q_base + (tid + 64u) * 2u], Q[q_base + (tid + 64u) * 2u + 1u]); }
 
     var m_state: f32 = -1.0e30;
     var l_state: f32 = 0.0;
-    var acc = vec4<f32>(0.0);
+    var acc0 = vec2<f32>(0.0);
+    var acc1 = vec2<f32>(0.0);
 
-    for (var t = kv_begin; t < kv_end; t = t + 1u) {{
+    for (var t = kv_begin; t < kv_end; t = t + 1u) {
+        let kv_row = (kv_head * pc.max_seq + t) * half_dim;
         var qk_part: f32 = 0.0;
-        if (tid < pc.head_dim) {{ qk_part = qk_part + q_reg.x * load_kv_k(kv_head, t, tid); }}
-        if (tid + 64u < pc.head_dim) {{ qk_part = qk_part + q_reg.y * load_kv_k(kv_head, t, tid + 64u); }}
-        if (tid + 128u < pc.head_dim) {{ qk_part = qk_part + q_reg.z * load_kv_k(kv_head, t, tid + 128u); }}
-        if (tid + 192u < pc.head_dim) {{ qk_part = qk_part + q_reg.w * load_kv_k(kv_head, t, tid + 192u); }}
+        if (tid < half_dim) {
+            let kp = unpack2x16float(K_cache[kv_row + tid]);
+            qk_part = qk_part + q0.x * kp.x + q0.y * kp.y;
+        }
+        if (tid + 64u < half_dim) {
+            let kp = unpack2x16float(K_cache[kv_row + tid + 64u]);
+            qk_part = qk_part + q1.x * kp.x + q1.y * kp.y;
+        }
 
         smem_qk[tid] = qk_part;
         workgroupBarrier();
-        if (tid < 32u) {{ smem_qk[tid] = smem_qk[tid] + smem_qk[tid + 32u]; }}
+        if (tid < 32u) { smem_qk[tid] = smem_qk[tid] + smem_qk[tid + 32u]; }
         workgroupBarrier();
-        if (tid < 16u) {{ smem_qk[tid] = smem_qk[tid] + smem_qk[tid + 16u]; }}
+        if (tid < 16u) { smem_qk[tid] = smem_qk[tid] + smem_qk[tid + 16u]; }
         workgroupBarrier();
-        if (tid < 8u) {{ smem_qk[tid] = smem_qk[tid] + smem_qk[tid + 8u]; }}
+        if (tid < 8u) { smem_qk[tid] = smem_qk[tid] + smem_qk[tid + 8u]; }
         workgroupBarrier();
-        if (tid < 4u) {{ smem_qk[tid] = smem_qk[tid] + smem_qk[tid + 4u]; }}
+        if (tid < 4u) { smem_qk[tid] = smem_qk[tid] + smem_qk[tid + 4u]; }
         workgroupBarrier();
-        if (tid < 2u) {{ smem_qk[tid] = smem_qk[tid] + smem_qk[tid + 2u]; }}
+        if (tid < 2u) { smem_qk[tid] = smem_qk[tid] + smem_qk[tid + 2u]; }
         workgroupBarrier();
 
         var score = (smem_qk[0] + smem_qk[1]) * pc.scale;
         workgroupBarrier();
-        if (pc.softcap > 0.0) {{
+        if (pc.softcap > 0.0) {
             score = pc.softcap * tanh(score / pc.softcap);
-        }}
+        }
 
         let m_new = max(m_state, score);
         let alpha = exp(m_state - m_new);
@@ -494,21 +1270,131 @@ fn main(
         l_state = l_state * alpha + p;
         m_state = m_new;
 
-        if (tid < pc.head_dim) {{ acc.x = acc.x * alpha + p * load_kv_v(kv_head, t, tid); }}
-        if (tid + 64u < pc.head_dim) {{ acc.y = acc.y * alpha + p * load_kv_v(kv_head, t, tid + 64u); }}
-        if (tid + 128u < pc.head_dim) {{ acc.z = acc.z * alpha + p * load_kv_v(kv_head, t, tid + 128u); }}
-        if (tid + 192u < pc.head_dim) {{ acc.w = acc.w * alpha + p * load_kv_v(kv_head, t, tid + 192u); }}
-    }}
+        if (tid < half_dim) {
+            let vp = unpack2x16float(V_cache[kv_row + tid]);
+            acc0 = acc0 * alpha + p * vp;
+        }
+        if (tid + 64u < half_dim) {
+            let vp = unpack2x16float(V_cache[kv_row + tid + 64u]);
+            acc1 = acc1 * alpha + p * vp;
+        }
+    }
 
     let inv_l = select(0.0, 1.0 / l_state, l_state > 0.0);
-    if (tid < pc.head_dim) {{ Out[q_base + tid] = acc.x * inv_l; }}
-    if (tid + 64u < pc.head_dim) {{ Out[q_base + tid + 64u] = acc.y * inv_l; }}
-    if (tid + 128u < pc.head_dim) {{ Out[q_base + tid + 128u] = acc.z * inv_l; }}
-    if (tid + 192u < pc.head_dim) {{ Out[q_base + tid + 192u] = acc.w * inv_l; }}
-}}
+    if (tid < half_dim) {
+        Out[q_base + tid * 2u] = acc0.x * inv_l;
+        Out[q_base + tid * 2u + 1u] = acc0.y * inv_l;
+    }
+    if (tid + 64u < half_dim) {
+        Out[q_base + (tid + 64u) * 2u] = acc1.x * inv_l;
+        Out[q_base + (tid + 64u) * 2u + 1u] = acc1.y * inv_l;
+    }
+}
 "#
-    );
-    s
+                .to_owned()
+            } else {
+                r#"
+struct Pc {
+    m: u32,
+    h_q: u32,
+    h_kv: u32,
+    head_dim: u32,
+    max_seq: u32,
+    kv_start_pos: u32,
+    sliding_window: u32,
+    scale: f32,
+    softcap: f32,
+}
+var<immediate> pc: Pc;
+
+@group(0) @binding(0) var<storage, read> Q: array<f32>;
+@group(0) @binding(1) var<storage, read> K_cache: array<f32>;
+@group(0) @binding(2) var<storage, read> V_cache: array<f32>;
+@group(0) @binding(3) var<storage, read_write> Out: array<f32>;
+
+var<workgroup> smem_qk: array<f32, 64>;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
+    let tid = lid.x;
+    let q_head = wid.x;
+    let q_row = wid.y;
+    if (q_head >= pc.h_q || q_row >= pc.m) {
+        return;
+    }
+
+    let ratio = pc.h_q / pc.h_kv;
+    let kv_head = q_head / ratio;
+    let kv_end = pc.kv_start_pos + q_row + 1u;
+    var kv_begin: u32 = 0u;
+    if (pc.sliding_window > 0u && kv_end > pc.sliding_window) {
+        kv_begin = kv_end - pc.sliding_window;
+    }
+
+    let q_base = (q_row * pc.h_q + q_head) * pc.head_dim;
+    var q_reg = vec4<f32>(0.0);
+    if (tid < pc.head_dim) { q_reg.x = Q[q_base + tid]; }
+    if (tid + 64u < pc.head_dim) { q_reg.y = Q[q_base + tid + 64u]; }
+    if (tid + 128u < pc.head_dim) { q_reg.z = Q[q_base + tid + 128u]; }
+    if (tid + 192u < pc.head_dim) { q_reg.w = Q[q_base + tid + 192u]; }
+
+    var m_state: f32 = -1.0e30;
+    var l_state: f32 = 0.0;
+    var acc = vec4<f32>(0.0);
+
+    for (var t = kv_begin; t < kv_end; t = t + 1u) {
+        let kv_row = (kv_head * pc.max_seq + t) * pc.head_dim;
+        var qk_part: f32 = 0.0;
+        if (tid < pc.head_dim) { qk_part = qk_part + q_reg.x * K_cache[kv_row + tid]; }
+        if (tid + 64u < pc.head_dim) { qk_part = qk_part + q_reg.y * K_cache[kv_row + tid + 64u]; }
+        if (tid + 128u < pc.head_dim) { qk_part = qk_part + q_reg.z * K_cache[kv_row + tid + 128u]; }
+        if (tid + 192u < pc.head_dim) { qk_part = qk_part + q_reg.w * K_cache[kv_row + tid + 192u]; }
+
+        smem_qk[tid] = qk_part;
+        workgroupBarrier();
+        if (tid < 32u) { smem_qk[tid] = smem_qk[tid] + smem_qk[tid + 32u]; }
+        workgroupBarrier();
+        if (tid < 16u) { smem_qk[tid] = smem_qk[tid] + smem_qk[tid + 16u]; }
+        workgroupBarrier();
+        if (tid < 8u) { smem_qk[tid] = smem_qk[tid] + smem_qk[tid + 8u]; }
+        workgroupBarrier();
+        if (tid < 4u) { smem_qk[tid] = smem_qk[tid] + smem_qk[tid + 4u]; }
+        workgroupBarrier();
+        if (tid < 2u) { smem_qk[tid] = smem_qk[tid] + smem_qk[tid + 2u]; }
+        workgroupBarrier();
+
+        var score = (smem_qk[0] + smem_qk[1]) * pc.scale;
+        workgroupBarrier();
+        if (pc.softcap > 0.0) {
+            score = pc.softcap * tanh(score / pc.softcap);
+        }
+
+        let m_new = max(m_state, score);
+        let alpha = exp(m_state - m_new);
+        let p = exp(score - m_new);
+        l_state = l_state * alpha + p;
+        m_state = m_new;
+
+        if (tid < pc.head_dim) { acc.x = acc.x * alpha + p * V_cache[kv_row + tid]; }
+        if (tid + 64u < pc.head_dim) { acc.y = acc.y * alpha + p * V_cache[kv_row + tid + 64u]; }
+        if (tid + 128u < pc.head_dim) { acc.z = acc.z * alpha + p * V_cache[kv_row + tid + 128u]; }
+        if (tid + 192u < pc.head_dim) { acc.w = acc.w * alpha + p * V_cache[kv_row + tid + 192u]; }
+    }
+
+    let inv_l = select(0.0, 1.0 / l_state, l_state > 0.0);
+    if (tid < pc.head_dim) { Out[q_base + tid] = acc.x * inv_l; }
+    if (tid + 64u < pc.head_dim) { Out[q_base + tid + 64u] = acc.y * inv_l; }
+    if (tid + 128u < pc.head_dim) { Out[q_base + tid + 128u] = acc.z * inv_l; }
+    if (tid + 192u < pc.head_dim) { Out[q_base + tid + 192u] = acc.w * inv_l; }
+}
+"#
+                .to_owned()
+            }
+        }
+    }
 }
 
 /// Fused SwiGLU / GeGLU on a merged `[M, 2 * I]` Gate+Up buffer -> `Out[M, I]`.
@@ -837,15 +1723,43 @@ mod tests {
             compile_wgsl_to_spv(name, src, "main", flags)
                 .unwrap_or_else(|e| panic!("failed {name}: {e}"));
         }
+        for sub in [false, true] {
+            for vec4 in [false, true] {
+                let n1 = wgsl_rms_norm_opt(sub, vec4);
+                let n2 = wgsl_residual_rms_norm_opt(sub, vec4);
+                let f = CompileFlags {
+                    spirv_1_6: sub,
+                    subgroups: sub,
+                    ..Default::default()
+                };
+                compile_wgsl_to_spv(&format!("rms_norm_sg{sub}_v4{vec4}"), &n1, "main", f)
+                    .expect("rms_norm_opt");
+                compile_wgsl_to_spv(&format!("res_rms_norm_sg{sub}_v4{vec4}"), &n2, "main", f)
+                    .expect("res_rms_norm_opt");
+            }
+        }
         for is_f16 in [false, true] {
-            let attn = wgsl_attention_online_softmax(is_f16);
-            compile_wgsl_to_spv(
-                if is_f16 { "attn_f16" } else { "attn_f32" },
-                &attn,
-                "main",
-                flags,
-            )
-            .expect("attn spv");
+            for (mode, use_sg) in [
+                (AttnSubgroupMode::PortableFallback, false),
+                (AttnSubgroupMode::DynamicSubgroup, true),
+                (AttnSubgroupMode::FixedWave32, true),
+            ] {
+                for is_dec in [false, true] {
+                    let attn = wgsl_attention_online_softmax(is_f16, mode, is_dec);
+                    let f = CompileFlags {
+                        spirv_1_6: use_sg,
+                        subgroups: use_sg,
+                        ..Default::default()
+                    };
+                    compile_wgsl_to_spv(
+                        &format!("attn_f16{is_f16}_{mode:?}_dec{is_dec}"),
+                        &attn,
+                        "main",
+                        f,
+                    )
+                    .expect("attn spv");
+                }
+            }
         }
     }
 }

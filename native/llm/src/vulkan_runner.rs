@@ -12,8 +12,8 @@ use std::time::Instant;
 use hc4rs::io::gguf::{GgmlType, GgufFile, GgufValue};
 use hc4rs::kernels::quant::types::{QuantType, bf16_bits_to_f32, f16_bits_to_f32, f32_to_f16_bits};
 use hc4rs::vulkan_fast::{
-    FastBuf, FastDescriptorSet, FastOpProfiler, ProfileStage, VulkanFastDevice,
-    dequant_dispatch_x, gemv_dp4a_rows_per_wg, pipe_names, push_words,
+    FastBuf, FastDescriptorSet, FastOpProfiler, FastPipeline, ProfileStage, VulkanFastDevice,
+    dequant_dispatch_x, gemv_dp4a_rows_per_wg, pipe_names, push_words, quantize_q8_1_dispatch_x,
 };
 use hc4rs::{DType, Hc4jError, Hc4jResult};
 
@@ -149,22 +149,51 @@ struct DecodeLayerSets {
     attn_norm: FastDescriptorSet,
     post_attn_norm: Option<FastDescriptorSet>,
     qkv: Option<FastDescriptorSet>,
+    qkv_pipe: Option<FastPipeline>,
     q: Option<FastDescriptorSet>,
+    q_pipe: Option<FastPipeline>,
     k: Option<FastDescriptorSet>,
+    k_pipe: Option<FastPipeline>,
     v: Option<FastDescriptorSet>,
+    v_pipe: Option<FastPipeline>,
     q_norm: Option<FastDescriptorSet>,
     k_norm: Option<FastDescriptorSet>,
     kv_append: FastDescriptorSet,
     attn: FastDescriptorSet,
     o_proj: FastDescriptorSet,
+    o_proj_pipe: FastPipeline,
     res_ffn_norm: FastDescriptorSet,
     gate_up: Option<FastDescriptorSet>,
+    gate_up_pipe: Option<FastPipeline>,
     gate: Option<FastDescriptorSet>,
+    gate_pipe: Option<FastPipeline>,
     up: Option<FastDescriptorSet>,
+    up_pipe: Option<FastPipeline>,
     gated_act: FastDescriptorSet,
     down_proj: FastDescriptorSet,
+    down_proj_pipe: FastPipeline,
     post_ffn_norm: Option<FastDescriptorSet>,
     res_add_down: FastDescriptorSet,
+}
+
+#[derive(Clone, Copy)]
+struct DecodePipes {
+    embed: FastPipeline,
+    quantize_q8_1: Option<FastPipeline>,
+    rms_norm: FastPipeline,
+    res_rms_norm: FastPipeline,
+    qk_rms_norm: FastPipeline,
+    split_qkv: FastPipeline,
+    rope: FastPipeline,
+    kv_append: FastPipeline,
+    attn: FastPipeline,
+    gated_split: FastPipeline,
+    gated_sep: FastPipeline,
+    add_in_place: FastPipeline,
+    softcap_tanh: FastPipeline,
+    argmax_stage1: FastPipeline,
+    argmax_stage2: FastPipeline,
+    lm_head: FastPipeline,
 }
 
 struct DecodeScratch {
@@ -210,8 +239,9 @@ pub struct VulkanFastRunner {
     k_caches: Vec<FastBuf>,
     v_caches: Vec<FastBuf>,
 
-    // Decode scratch & static descriptor sets
+    // Decode scratch, pre-resolved pipelines, & static descriptor sets
     scratch: DecodeScratch,
+    decode_pipes: DecodePipes,
     layer_sets: Vec<DecodeLayerSets>,
     last_profiler: Option<FastOpProfiler>,
 }
@@ -839,28 +869,130 @@ impl VulkanFastRunner {
                 .transpose()?;
             let res_add_down = dev.alloc_descriptor_set(&[&x, &down_out])?;
 
+            let qkv_pipe = layer
+                .qkv_proj
+                .as_ref()
+                .map(|w| dev.pipeline_handle(w.gemv_pipeline(use_dp4a)))
+                .transpose()?;
+            let q_pipe = layer
+                .q_proj
+                .as_ref()
+                .map(|w| dev.pipeline_handle(w.gemv_pipeline(use_dp4a)))
+                .transpose()?;
+            let k_pipe = layer
+                .k_proj
+                .as_ref()
+                .map(|w| dev.pipeline_handle(w.gemv_pipeline(use_dp4a)))
+                .transpose()?;
+            let v_pipe = layer
+                .v_proj
+                .as_ref()
+                .map(|w| dev.pipeline_handle(w.gemv_pipeline(use_dp4a)))
+                .transpose()?;
+            let o_proj_pipe = dev.pipeline_handle(layer.o_proj.gemv_pipeline(use_dp4a))?;
+            let gate_up_pipe = layer
+                .gate_up_proj
+                .as_ref()
+                .map(|w| dev.pipeline_handle(w.gemv_pipeline(use_dp4a)))
+                .transpose()?;
+            let gate_pipe = layer
+                .gate_proj
+                .as_ref()
+                .map(|w| dev.pipeline_handle(w.gemv_pipeline(use_dp4a)))
+                .transpose()?;
+            let up_pipe = layer
+                .up_proj
+                .as_ref()
+                .map(|w| dev.pipeline_handle(w.gemv_pipeline(use_dp4a)))
+                .transpose()?;
+            let down_proj_pipe = dev.pipeline_handle(layer.down_proj.gemv_pipeline(use_dp4a))?;
+
             layer_sets.push(DecodeLayerSets {
                 attn_norm,
                 post_attn_norm,
                 qkv: qkv_set,
+                qkv_pipe,
                 q: q_set,
+                q_pipe,
                 k: k_set,
+                k_pipe,
                 v: v_set,
+                v_pipe,
                 q_norm,
                 k_norm,
                 kv_append,
                 attn,
                 o_proj,
+                o_proj_pipe,
                 res_ffn_norm,
                 gate_up: gate_up_set,
+                gate_up_pipe,
                 gate: gate_set,
+                gate_pipe,
                 up: up_set,
+                up_pipe,
                 gated_act,
                 down_proj,
+                down_proj_pipe,
                 post_ffn_norm,
                 res_add_down,
             });
         }
+
+        let lm_pipe_name = match lm_head_kind {
+            WeightKind::F32 => pipe_names::GEMV_F32,
+            WeightKind::F16 => pipe_names::GEMV_F16,
+            WeightKind::Quant(qt) => {
+                if use_dp4a {
+                    pipe_names::gemv_dp4a(qt)
+                } else {
+                    pipe_names::gemv_f32_fb(qt)
+                }
+            }
+        };
+        let is_f16_kv = eff_kv == DType::F16;
+        let decode_pipes = DecodePipes {
+            embed: dev.pipeline_handle(pipe_names::EMBEDDING)?,
+            quantize_q8_1: if use_dp4a {
+                Some(dev.pipeline_handle(pipe_names::QUANTIZE_Q8_1)?)
+            } else {
+                None
+            },
+            rms_norm: dev.pipeline_handle(if h.is_multiple_of(4) {
+                pipe_names::RMS_NORM_VEC4
+            } else {
+                pipe_names::RMS_NORM
+            })?,
+            res_rms_norm: dev.pipeline_handle(if h.is_multiple_of(4) {
+                pipe_names::RESIDUAL_RMS_NORM_VEC4
+            } else {
+                pipe_names::RESIDUAL_RMS_NORM
+            })?,
+            qk_rms_norm: dev.pipeline_handle(if config.head_dim.is_multiple_of(4) {
+                pipe_names::RMS_NORM_VEC4
+            } else {
+                pipe_names::RMS_NORM
+            })?,
+            split_qkv: dev.pipeline_handle(pipe_names::SPLIT_QKV)?,
+            rope: dev.pipeline_handle(pipe_names::ROPE)?,
+            kv_append: dev.pipeline_handle(if is_f16_kv {
+                pipe_names::KV_APPEND_F16
+            } else {
+                pipe_names::KV_APPEND_F32
+            })?,
+            attn: dev.pipeline_handle(if is_f16_kv {
+                pipe_names::DECODE_ATTN_F16
+            } else {
+                pipe_names::DECODE_ATTN_F32
+            })?,
+            gated_split: dev.pipeline_handle(pipe_names::GATED_SPLIT)?,
+            gated_sep: dev.pipeline_handle(pipe_names::GATED_SEP)?,
+            add_in_place: dev.pipeline_handle(pipe_names::ADD_IN_PLACE)?,
+            softcap_tanh: dev.pipeline_handle(pipe_names::SOFTCAP_TANH)?,
+            argmax_stage1: dev.pipeline_handle(pipe_names::ARGMAX_STAGE1)?,
+            argmax_stage2: dev.pipeline_handle(pipe_names::ARGMAX_STAGE2)?,
+            lm_head: dev.pipeline_handle(lm_pipe_name)?,
+        };
 
         let runner = Self {
             dev,
@@ -900,6 +1032,7 @@ impl VulkanFastRunner {
                 set_argmax1,
                 set_argmax2,
             },
+            decode_pipes,
             layer_sets,
             last_profiler: None,
         };
@@ -984,32 +1117,24 @@ impl VulkanFastRunner {
         let inter = self.config.intermediate_size;
         let eps = self.config.rms_norm_eps;
         let use_dp4a = self.dev.caps().supports_dp4a;
+        let sg32_exact = self.dev.is_sg32_exact();
         let is_f16_kv = self.kv_dtype == DType::F16;
-        let kv_append_pipe = if is_f16_kv {
-            pipe_names::KV_APPEND_F16
-        } else {
-            pipe_names::KV_APPEND_F32
-        };
-        let attn_pipe = if is_f16_kv {
-            pipe_names::ATTN_F16
-        } else {
-            pipe_names::ATTN_F32
-        };
         let is_geglu = u32::from(self.config.use_geglu);
         let interleaved = u32::from(self.config.rope_interleaved);
         let scale = 1.0f32 / (self.config.head_dim as f32).sqrt();
         let attn_softcap = self.config.attn_logit_softcap.unwrap_or(0.0);
+        let pipes = self.decode_pipes;
 
         self.dev.begin_batch(profile)?;
-        self.dev.dispatch(
-            pipe_names::EMBEDDING,
+        self.dev.dispatch_fast(
+            pipes.embed,
             self.scratch.set_embed,
-            &push_words(&[
+            &[
                 1,
                 h as u32,
                 self.embed_kind as u32,
                 self.config.embed_scale.to_bits(),
-            ]),
+            ],
             (h as u32).div_ceil(256),
             1,
             1,
@@ -1017,15 +1142,47 @@ impl VulkanFastRunner {
             false,
         )?;
 
+        let norm_pc = [1u32, h as u32, eps.to_bits(), 0.0f32.to_bits()];
+        let qk_norm_pc_q = [
+            self.config.num_attention_heads as u32,
+            self.config.head_dim as u32,
+            eps.to_bits(),
+            0.0f32.to_bits(),
+        ];
+        let qk_norm_pc_k = [
+            self.config.num_key_value_heads as u32,
+            self.config.head_dim as u32,
+            eps.to_bits(),
+            0.0f32.to_bits(),
+        ];
+        let kv_append_pc = [
+            1u32,
+            self.config.num_key_value_heads as u32,
+            self.config.head_dim as u32,
+            self.max_seq_len as u32,
+            pos as u32,
+        ];
+        let kv_elems = if is_f16_kv { kv_dim / 2 } else { kv_dim };
+        let kv_gx = (kv_elems as u32).div_ceil(256);
+        let q8_h_gx = quantize_q8_1_dispatch_x(h, sg32_exact);
+        let q8_q_gx = quantize_q8_1_dispatch_x(q_dim, sg32_exact);
+        let q8_i_gx = quantize_q8_1_dispatch_x(inter, sg32_exact);
+        let rope_pairs_q = self.config.num_attention_heads * (self.config.head_dim / 2);
+        let rope_pairs_k = self.config.num_key_value_heads * (self.config.head_dim / 2);
+        let rope_q_gx = (rope_pairs_q as u32).div_ceil(256);
+        let rope_k_gx = (rope_pairs_k as u32).div_ceil(256);
+        let gated_gx = (inter as u32).div_ceil(256);
+        let add_gx = (h as u32).div_ceil(256);
+
         for l in 0..self.layers.len() {
             let layer = &self.layers[l];
             let ls = &self.layer_sets[l];
 
             // Attn RMSNorm
-            self.dev.dispatch(
-                pipe_names::RMS_NORM,
+            self.dev.dispatch_fast(
+                pipes.rms_norm,
                 ls.attn_norm,
-                &push_words(&[1, h as u32, eps.to_bits(), 0.0f32.to_bits()]),
+                &norm_pc,
                 1,
                 1,
                 1,
@@ -1034,37 +1191,35 @@ impl VulkanFastRunner {
             )?;
 
             // QKV Projections
-            if let (Some(w), Some(set)) = (&layer.qkv_proj, ls.qkv) {
-                let mut barrier = true;
+            if let (Some(w), Some(set), Some(qkv_pipe)) = (&layer.qkv_proj, ls.qkv, ls.qkv_pipe) {
                 if w.needs_q8_1(use_dp4a) {
-                    self.dev.dispatch(
-                        pipe_names::QUANTIZE_Q8_1,
+                    self.dev.dispatch_fast(
+                        pipes.quantize_q8_1.expect("q8"),
                         self.scratch.set_quant_x_norm,
-                        &push_words(&[h as u32, 1]),
-                        (h / 32) as u32,
+                        &[h as u32, 1],
+                        q8_h_gx,
                         1,
                         1,
                         ProfileStage::QkvProj,
                         true,
                     )?;
-                    barrier = true;
                 }
                 let has_bias = u32::from(w.bias.is_some());
-                self.dev.dispatch(
-                    w.gemv_pipeline(use_dp4a),
+                self.dev.dispatch_fast(
+                    qkv_pipe,
                     set,
-                    &push_words(&[w.rows as u32, w.cols as u32, has_bias]),
+                    &[w.rows as u32, w.cols as u32, has_bias],
                     w.gemv_gx(use_dp4a),
                     1,
                     1,
                     ProfileStage::QkvProj,
-                    barrier,
+                    true,
                 )?;
                 let total_qkv = q_dim + 2 * kv_dim;
-                self.dev.dispatch(
-                    pipe_names::SPLIT_QKV,
+                self.dev.dispatch_fast(
+                    pipes.split_qkv,
                     self.scratch.set_split_qkv,
-                    &push_words(&[1, q_dim as u32, kv_dim as u32]),
+                    &[1, q_dim as u32, kv_dim as u32],
                     (total_qkv as u32).div_ceil(256),
                     1,
                     1,
@@ -1077,26 +1232,26 @@ impl VulkanFastRunner {
                 let v = layer.v_proj.as_ref().expect("v_proj");
                 let need_q8 = q.needs_q8_1(use_dp4a) || k.needs_q8_1(use_dp4a) || v.needs_q8_1(use_dp4a);
                 if need_q8 {
-                    self.dev.dispatch(
-                        pipe_names::QUANTIZE_Q8_1,
+                    self.dev.dispatch_fast(
+                        pipes.quantize_q8_1.expect("q8"),
                         self.scratch.set_quant_x_norm,
-                        &push_words(&[h as u32, 1]),
-                        (h / 32) as u32,
+                        &[h as u32, 1],
+                        q8_h_gx,
                         1,
                         1,
                         ProfileStage::QkvProj,
                         true,
                     )?;
                 }
-                for (proj, set, first) in [
-                    (q, ls.q.expect("q set"), true),
-                    (k, ls.k.expect("k set"), false),
-                    (v, ls.v.expect("v set"), false),
+                for (proj, pipe, set, first) in [
+                    (q, ls.q_pipe.expect("q pipe"), ls.q.expect("q set"), true),
+                    (k, ls.k_pipe.expect("k pipe"), ls.k.expect("k set"), false),
+                    (v, ls.v_pipe.expect("v pipe"), ls.v.expect("v set"), false),
                 ] {
-                    self.dev.dispatch(
-                        proj.gemv_pipeline(use_dp4a),
+                    self.dev.dispatch_fast(
+                        pipe,
                         set,
-                        &push_words(&[proj.rows as u32, proj.cols as u32, u32::from(proj.bias.is_some())]),
+                        &[proj.rows as u32, proj.cols as u32, u32::from(proj.bias.is_some())],
                         proj.gemv_gx(use_dp4a),
                         1,
                         1,
@@ -1108,15 +1263,10 @@ impl VulkanFastRunner {
 
             // Optional QK per-head RMSNorm
             if let Some(qn_set) = ls.q_norm {
-                self.dev.dispatch(
-                    pipe_names::RMS_NORM,
+                self.dev.dispatch_fast(
+                    pipes.qk_rms_norm,
                     qn_set,
-                    &push_words(&[
-                        self.config.num_attention_heads as u32,
-                        self.config.head_dim as u32,
-                        eps.to_bits(),
-                        0.0f32.to_bits(),
-                    ]),
+                    &qk_norm_pc_q,
                     self.config.num_attention_heads as u32,
                     1,
                     1,
@@ -1125,15 +1275,10 @@ impl VulkanFastRunner {
                 )?;
             }
             if let Some(kn_set) = ls.k_norm {
-                self.dev.dispatch(
-                    pipe_names::RMS_NORM,
+                self.dev.dispatch_fast(
+                    pipes.qk_rms_norm,
                     kn_set,
-                    &push_words(&[
-                        self.config.num_key_value_heads as u32,
-                        self.config.head_dim as u32,
-                        eps.to_bits(),
-                        0.0f32.to_bits(),
-                    ]),
+                    &qk_norm_pc_k,
                     self.config.num_key_value_heads as u32,
                     1,
                     1,
@@ -1144,11 +1289,10 @@ impl VulkanFastRunner {
 
             // RoPE Q & K + KV append
             let theta = self.config.layer_rope_theta(l);
-            let rope_pairs_q = self.config.num_attention_heads * (self.config.head_dim / 2);
-            self.dev.dispatch(
-                pipe_names::ROPE,
+            self.dev.dispatch_fast(
+                pipes.rope,
                 self.scratch.set_rope_q,
-                &push_words(&[
+                &[
                     1,
                     self.config.num_attention_heads as u32,
                     self.config.head_dim as u32,
@@ -1156,18 +1300,17 @@ impl VulkanFastRunner {
                     pos as u32,
                     theta.to_bits(),
                     interleaved,
-                ]),
-                (rope_pairs_q as u32).div_ceil(256),
+                ],
+                rope_q_gx,
                 1,
                 1,
                 ProfileStage::RopeKv,
                 true,
             )?;
-            let rope_pairs_k = self.config.num_key_value_heads * (self.config.head_dim / 2);
-            self.dev.dispatch(
-                pipe_names::ROPE,
+            self.dev.dispatch_fast(
+                pipes.rope,
                 self.scratch.set_rope_k,
-                &push_words(&[
+                &[
                     1,
                     self.config.num_key_value_heads as u32,
                     self.config.head_dim as u32,
@@ -1175,41 +1318,34 @@ impl VulkanFastRunner {
                     pos as u32,
                     theta.to_bits(),
                     interleaved,
-                ]),
-                (rope_pairs_k as u32).div_ceil(256),
+                ],
+                rope_k_gx,
                 1,
                 1,
                 ProfileStage::RopeKv,
                 false,
             )?;
-            let kv_elems = if is_f16_kv { kv_dim / 2 } else { kv_dim };
-            self.dev.dispatch(
-                kv_append_pipe,
+            self.dev.dispatch_fast(
+                pipes.kv_append,
                 ls.kv_append,
-                &push_words(&[
-                    1,
-                    self.config.num_key_value_heads as u32,
-                    self.config.head_dim as u32,
-                    self.max_seq_len as u32,
-                    pos as u32,
-                ]),
-                (kv_elems as u32).div_ceil(256),
+                &kv_append_pc,
+                kv_gx,
                 1,
                 1,
                 ProfileStage::RopeKv,
                 true,
             )?;
 
-            // Single-pass GQA Decode Attention
+            // Single-pass Coalesced Warp-per-Token GQA Decode Attention
             let sliding_w = if self.config.is_sliding_layer(l) {
                 self.config.sliding_window.unwrap_or(0)
             } else {
                 0
             };
-            self.dev.dispatch(
-                attn_pipe,
+            self.dev.dispatch_fast(
+                pipes.attn,
                 ls.attn,
-                &push_words(&[
+                &[
                     1,
                     self.config.num_attention_heads as u32,
                     self.config.num_key_value_heads as u32,
@@ -1219,7 +1355,7 @@ impl VulkanFastRunner {
                     sliding_w as u32,
                     scale.to_bits(),
                     attn_softcap.to_bits(),
-                ]),
+                ],
                 self.config.num_attention_heads as u32,
                 1,
                 1,
@@ -1229,25 +1365,25 @@ impl VulkanFastRunner {
 
             // O projection
             if layer.o_proj.needs_q8_1(use_dp4a) {
-                self.dev.dispatch(
-                    pipe_names::QUANTIZE_Q8_1,
+                self.dev.dispatch_fast(
+                    pipes.quantize_q8_1.expect("q8"),
                     self.scratch.set_quant_attn_out,
-                    &push_words(&[q_dim as u32, 1]),
-                    (q_dim / 32) as u32,
+                    &[q_dim as u32, 1],
+                    q8_q_gx,
                     1,
                     1,
                     ProfileStage::OProj,
                     true,
                 )?;
             }
-            self.dev.dispatch(
-                layer.o_proj.gemv_pipeline(use_dp4a),
+            self.dev.dispatch_fast(
+                ls.o_proj_pipe,
                 ls.o_proj,
-                &push_words(&[
+                &[
                     layer.o_proj.rows as u32,
                     layer.o_proj.cols as u32,
                     u32::from(layer.o_proj.bias.is_some()),
-                ]),
+                ],
                 layer.o_proj.gemv_gx(use_dp4a),
                 1,
                 1,
@@ -1256,10 +1392,10 @@ impl VulkanFastRunner {
             )?;
 
             if let Some(pa_set) = ls.post_attn_norm {
-                self.dev.dispatch(
-                    pipe_names::RMS_NORM,
+                self.dev.dispatch_fast(
+                    pipes.rms_norm,
                     pa_set,
-                    &push_words(&[1, h as u32, eps.to_bits(), 0.0f32.to_bits()]),
+                    &norm_pc,
                     1,
                     1,
                     1,
@@ -1269,10 +1405,10 @@ impl VulkanFastRunner {
             }
 
             // Fused Residual Add + FFN RMSNorm
-            self.dev.dispatch(
-                pipe_names::RESIDUAL_RMS_NORM,
+            self.dev.dispatch_fast(
+                pipes.res_rms_norm,
                 ls.res_ffn_norm,
-                &push_words(&[1, h as u32, eps.to_bits(), 0.0f32.to_bits()]),
+                &norm_pc,
                 1,
                 1,
                 1,
@@ -1281,34 +1417,36 @@ impl VulkanFastRunner {
             )?;
 
             // MLP Gate + Up + Gated Activation
-            if let (Some(gu), Some(gu_set)) = (&layer.gate_up_proj, ls.gate_up) {
+            if let (Some(gu), Some(gu_set), Some(gu_pipe)) =
+                (&layer.gate_up_proj, ls.gate_up, ls.gate_up_pipe)
+            {
                 if gu.needs_q8_1(use_dp4a) {
-                    self.dev.dispatch(
-                        pipe_names::QUANTIZE_Q8_1,
+                    self.dev.dispatch_fast(
+                        pipes.quantize_q8_1.expect("q8"),
                         self.scratch.set_quant_x_norm,
-                        &push_words(&[h as u32, 1]),
-                        (h / 32) as u32,
+                        &[h as u32, 1],
+                        q8_h_gx,
                         1,
                         1,
                         ProfileStage::Mlp,
                         true,
                     )?;
                 }
-                self.dev.dispatch(
-                    gu.gemv_pipeline(use_dp4a),
+                self.dev.dispatch_fast(
+                    gu_pipe,
                     gu_set,
-                    &push_words(&[gu.rows as u32, gu.cols as u32, 0]),
+                    &[gu.rows as u32, gu.cols as u32, 0],
                     gu.gemv_gx(use_dp4a),
                     1,
                     1,
                     ProfileStage::Mlp,
                     true,
                 )?;
-                self.dev.dispatch(
-                    pipe_names::GATED_SPLIT,
+                self.dev.dispatch_fast(
+                    pipes.gated_split,
                     ls.gated_act,
-                    &push_words(&[1, inter as u32, is_geglu]),
-                    (inter as u32).div_ceil(256),
+                    &[1, inter as u32, is_geglu],
+                    gated_gx,
                     1,
                     1,
                     ProfileStage::Mlp,
@@ -1318,42 +1456,42 @@ impl VulkanFastRunner {
                 let g = layer.gate_proj.as_ref().expect("gate");
                 let u = layer.up_proj.as_ref().expect("up");
                 if g.needs_q8_1(use_dp4a) || u.needs_q8_1(use_dp4a) {
-                    self.dev.dispatch(
-                        pipe_names::QUANTIZE_Q8_1,
+                    self.dev.dispatch_fast(
+                        pipes.quantize_q8_1.expect("q8"),
                         self.scratch.set_quant_x_norm,
-                        &push_words(&[h as u32, 1]),
-                        (h / 32) as u32,
+                        &[h as u32, 1],
+                        q8_h_gx,
                         1,
                         1,
                         ProfileStage::Mlp,
                         true,
                     )?;
                 }
-                self.dev.dispatch(
-                    g.gemv_pipeline(use_dp4a),
+                self.dev.dispatch_fast(
+                    ls.gate_pipe.expect("gate pipe"),
                     ls.gate.expect("gate set"),
-                    &push_words(&[g.rows as u32, g.cols as u32, 0]),
+                    &[g.rows as u32, g.cols as u32, 0],
                     g.gemv_gx(use_dp4a),
                     1,
                     1,
                     ProfileStage::Mlp,
                     true,
                 )?;
-                self.dev.dispatch(
-                    u.gemv_pipeline(use_dp4a),
+                self.dev.dispatch_fast(
+                    ls.up_pipe.expect("up pipe"),
                     ls.up.expect("up set"),
-                    &push_words(&[u.rows as u32, u.cols as u32, 0]),
+                    &[u.rows as u32, u.cols as u32, 0],
                     u.gemv_gx(use_dp4a),
                     1,
                     1,
                     ProfileStage::Mlp,
                     false,
                 )?;
-                self.dev.dispatch(
-                    pipe_names::GATED_SEP,
+                self.dev.dispatch_fast(
+                    pipes.gated_sep,
                     ls.gated_act,
-                    &push_words(&[1, inter as u32, is_geglu]),
-                    (inter as u32).div_ceil(256),
+                    &[1, inter as u32, is_geglu],
+                    gated_gx,
                     1,
                     1,
                     ProfileStage::Mlp,
@@ -1363,21 +1501,21 @@ impl VulkanFastRunner {
 
             // Down projection
             if layer.down_proj.needs_q8_1(use_dp4a) {
-                self.dev.dispatch(
-                    pipe_names::QUANTIZE_Q8_1,
+                self.dev.dispatch_fast(
+                    pipes.quantize_q8_1.expect("q8"),
                     self.scratch.set_quant_mlp_act,
-                    &push_words(&[inter as u32, 1]),
-                    (inter / 32) as u32,
+                    &[inter as u32, 1],
+                    q8_i_gx,
                     1,
                     1,
                     ProfileStage::Mlp,
                     true,
                 )?;
             }
-            self.dev.dispatch(
-                layer.down_proj.gemv_pipeline(use_dp4a),
+            self.dev.dispatch_fast(
+                ls.down_proj_pipe,
                 ls.down_proj,
-                &push_words(&[layer.down_proj.rows as u32, layer.down_proj.cols as u32, 0]),
+                &[layer.down_proj.rows as u32, layer.down_proj.cols as u32, 0],
                 layer.down_proj.gemv_gx(use_dp4a),
                 1,
                 1,
@@ -1386,10 +1524,10 @@ impl VulkanFastRunner {
             )?;
 
             if let Some(pf_set) = ls.post_ffn_norm {
-                self.dev.dispatch(
-                    pipe_names::RMS_NORM,
+                self.dev.dispatch_fast(
+                    pipes.rms_norm,
                     pf_set,
-                    &push_words(&[1, h as u32, eps.to_bits(), 0.0f32.to_bits()]),
+                    &norm_pc,
                     1,
                     1,
                     1,
@@ -1398,11 +1536,11 @@ impl VulkanFastRunner {
                 )?;
             }
 
-            self.dev.dispatch(
-                pipe_names::ADD_IN_PLACE,
+            self.dev.dispatch_fast(
+                pipes.add_in_place,
                 ls.res_add_down,
-                &push_words(&[h as u32]),
-                (h as u32).div_ceil(256),
+                &[h as u32],
+                add_gx,
                 1,
                 1,
                 ProfileStage::Norm,
@@ -1411,10 +1549,10 @@ impl VulkanFastRunner {
         }
 
         // Final RMSNorm -> LM Head -> Optional Softcap -> Argmax / Sync
-        self.dev.dispatch(
-            pipe_names::RMS_NORM,
+        self.dev.dispatch_fast(
+            pipes.rms_norm,
             self.scratch.set_final_norm,
-            &push_words(&[1, h as u32, eps.to_bits(), 0.0f32.to_bits()]),
+            &norm_pc,
             1,
             1,
             1,
@@ -1433,24 +1571,15 @@ impl VulkanFastRunner {
         let h = self.config.hidden_size;
         let vocab = self.config.vocab_size;
         let use_dp4a = self.dev.caps().supports_dp4a;
+        let sg32_exact = self.dev.is_sg32_exact();
+        let pipes = self.decode_pipes;
 
-        let lm_pipe = match self.lm_head_kind {
-            WeightKind::F32 => pipe_names::GEMV_F32,
-            WeightKind::F16 => pipe_names::GEMV_F16,
-            WeightKind::Quant(qt) => {
-                if use_dp4a {
-                    pipe_names::gemv_dp4a(qt)
-                } else {
-                    pipe_names::gemv_f32_fb(qt)
-                }
-            }
-        };
         if need_q8_1_quant && use_dp4a && matches!(self.lm_head_kind, WeightKind::Quant(_)) {
-            self.dev.dispatch(
-                pipe_names::QUANTIZE_Q8_1,
+            self.dev.dispatch_fast(
+                pipes.quantize_q8_1.expect("q8"),
                 self.scratch.set_quant_x_norm,
-                &push_words(&[h as u32, 1]),
-                (h / 32) as u32,
+                &[h as u32, 1],
+                quantize_q8_1_dispatch_x(h, sg32_exact),
                 1,
                 1,
                 ProfileStage::LmHead,
@@ -1458,10 +1587,10 @@ impl VulkanFastRunner {
             )?;
         }
         let has_bias = u32::from(self.lm_head_separate.as_ref().is_some_and(|w| w.bias.is_some()));
-        self.dev.dispatch(
-            lm_pipe,
+        self.dev.dispatch_fast(
+            pipes.lm_head,
             self.scratch.set_lm_head,
-            &push_words(&[vocab as u32, h as u32, has_bias]),
+            &[vocab as u32, h as u32, has_bias],
             weight_gemv_gx(self.lm_head_kind, vocab, use_dp4a),
             1,
             1,
@@ -1472,10 +1601,10 @@ impl VulkanFastRunner {
         if let Some(sc) = self.config.final_logit_softcap
             && sc > 0.0
         {
-            self.dev.dispatch(
-                pipe_names::SOFTCAP_TANH,
+            self.dev.dispatch_fast(
+                pipes.softcap_tanh,
                 self.scratch.set_softcap_logits,
-                &push_words(&[vocab as u32, sc.to_bits()]),
+                &[vocab as u32, sc.to_bits()],
                 (vocab as u32).div_ceil(256),
                 1,
                 1,
@@ -1486,20 +1615,20 @@ impl VulkanFastRunner {
 
         if greedy {
             let num_groups = vocab.div_ceil(256).min(256);
-            self.dev.dispatch(
-                pipe_names::ARGMAX_STAGE1,
+            self.dev.dispatch_fast(
+                pipes.argmax_stage1,
                 self.scratch.set_argmax1,
-                &push_words(&[vocab as u32, num_groups as u32]),
+                &[vocab as u32, num_groups as u32],
                 num_groups as u32,
                 1,
                 1,
                 ProfileStage::Argmax,
                 true,
             )?;
-            self.dev.dispatch(
-                pipe_names::ARGMAX_STAGE2,
+            self.dev.dispatch_fast(
+                pipes.argmax_stage2,
                 self.scratch.set_argmax2,
-                &push_words(&[num_groups as u32]),
+                &[num_groups as u32],
                 1,
                 1,
                 1,
@@ -1627,10 +1756,26 @@ impl VulkanFastRunner {
                 false,
             )?;
 
+            let norm_h_pipe = if h.is_multiple_of(4) {
+                pipe_names::RMS_NORM_VEC4
+            } else {
+                pipe_names::RMS_NORM
+            };
+            let res_norm_h_pipe = if h.is_multiple_of(4) {
+                pipe_names::RESIDUAL_RMS_NORM_VEC4
+            } else {
+                pipe_names::RESIDUAL_RMS_NORM
+            };
+            let norm_qk_pipe = if self.config.head_dim.is_multiple_of(4) {
+                pipe_names::RMS_NORM_VEC4
+            } else {
+                pipe_names::RMS_NORM
+            };
+
             for l in 0..self.layers.len() {
                 let set_an = self.dev.alloc_transient_descriptor_set(&[&xp, &self.layers[l].attn_norm, &xnp])?;
                 self.dev.dispatch(
-                    pipe_names::RMS_NORM,
+                    norm_h_pipe,
                     set_an,
                     &push_words(&[m as u32, h as u32, eps.to_bits(), 0.0f32.to_bits()]),
                     m as u32,
@@ -1668,7 +1813,7 @@ impl VulkanFastRunner {
                                                stage: ProfileStage|
                  -> Hc4jResult<()> {
                     let has_bias = u32::from(w.bias.is_some());
-                    let use_cm = use_coopmat && in_f16.is_some() && (m * w.cols).is_multiple_of(2);
+                    let use_cm = use_coopmat && in_f16.is_some() && w.cols.is_multiple_of(8);
                     match w.kind {
                         WeightKind::F32 => {
                             let set = dev.alloc_linear_descriptor_set(in_b, &w.buf, w.bias.as_ref(), out_b, true)?;
@@ -1691,7 +1836,7 @@ impl VulkanFastRunner {
                                     pipe_names::COOPMAT_GEMM_F16,
                                     set,
                                     &push_words(&[m as u32, w.cols as u32, w.rows as u32, has_bias]),
-                                    (w.rows as u32).div_ceil(64),
+                                    (w.rows as u32).div_ceil(128),
                                     (m as u32).div_ceil(64),
                                     1,
                                     stage,
@@ -1731,7 +1876,7 @@ impl VulkanFastRunner {
                                     pipe_names::COOPMAT_GEMM_F16,
                                     set_mm,
                                     &push_words(&[m as u32, w.cols as u32, w.rows as u32, has_bias]),
-                                    (w.rows as u32).div_ceil(64),
+                                    (w.rows as u32).div_ceil(128),
                                     (m as u32).div_ceil(64),
                                     1,
                                     stage,
@@ -1792,7 +1937,7 @@ impl VulkanFastRunner {
                 if let Some(ref qn) = self.layers[l].q_norm {
                     let s_qn = self.dev.alloc_transient_descriptor_set(&[&qp, qn, &qp])?;
                     self.dev.dispatch(
-                        pipe_names::RMS_NORM,
+                        norm_qk_pipe,
                         s_qn,
                         &push_words(&[
                             (m * self.config.num_attention_heads) as u32,
@@ -1810,7 +1955,7 @@ impl VulkanFastRunner {
                 if let Some(ref kn) = self.layers[l].k_norm {
                     let s_kn = self.dev.alloc_transient_descriptor_set(&[&kp, kn, &kp])?;
                     self.dev.dispatch(
-                        pipe_names::RMS_NORM,
+                        norm_qk_pipe,
                         s_kn,
                         &push_words(&[
                             (m * self.config.num_key_value_heads) as u32,
@@ -1939,7 +2084,7 @@ impl VulkanFastRunner {
                 if let Some(ref pa) = self.layers[l].post_attn_norm {
                     let s_pa = self.dev.alloc_transient_descriptor_set(&[&op, pa, &op])?;
                     self.dev.dispatch(
-                        pipe_names::RMS_NORM,
+                        norm_h_pipe,
                         s_pa,
                         &push_words(&[m as u32, h as u32, eps.to_bits(), 0.0f32.to_bits()]),
                         m as u32,
@@ -1957,7 +2102,7 @@ impl VulkanFastRunner {
                     &xnp,
                 ])?;
                 self.dev.dispatch(
-                    pipe_names::RESIDUAL_RMS_NORM,
+                    res_norm_h_pipe,
                     s_rfn,
                     &push_words(&[m as u32, h as u32, eps.to_bits(), 0.0f32.to_bits()]),
                     m as u32,
@@ -2025,7 +2170,7 @@ impl VulkanFastRunner {
                 if let Some(ref pf) = self.layers[l].post_ffn_norm {
                     let s_pf = self.dev.alloc_transient_descriptor_set(&[&downp, pf, &downp])?;
                     self.dev.dispatch(
-                        pipe_names::RMS_NORM,
+                        norm_h_pipe,
                         s_pf,
                         &push_words(&[m as u32, h as u32, eps.to_bits(), 0.0f32.to_bits()]),
                         m as u32,
@@ -2054,7 +2199,7 @@ impl VulkanFastRunner {
                 self.dev
                     .cmd_copy_region_in_batch(&xp, last_row_byte, &self.scratch.x, 0, (h * 4) as u64)?;
                 self.dev.dispatch(
-                    pipe_names::RMS_NORM,
+                    norm_h_pipe,
                     self.scratch.set_final_norm,
                     &push_words(&[1, h as u32, eps.to_bits(), 0.0f32.to_bits()]),
                     1,

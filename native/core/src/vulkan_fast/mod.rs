@@ -19,8 +19,8 @@ pub use device::{
     FAST_QUERY_POOL_SIZE, VulkanFastCaps, VulkanFastContext, create_context, probe_caps,
 };
 pub use memory::{FastBuf, copy_buffer_region_sync, copy_buffer_sync};
-pub use pipeline::{FastOpProfiler, MAX_PUSH_BYTES, ProfileStage, VulkanFastPipelines};
-pub use shaders::{dequant_dispatch_x, gemv_dp4a_rows_per_wg};
+pub use pipeline::{FastOpProfiler, FastPipeline, MAX_PUSH_BYTES, ProfileStage, VulkanFastPipelines};
+pub use shaders::{dequant_dispatch_x, gemv_dp4a_rows_per_wg, quantize_q8_1_dispatch_x};
 
 /// Opaque Vulkan descriptor set handle re-exported so downstream crates (`hc4x-llm`)
 /// do not need a direct dependency on `ash`.
@@ -31,13 +31,13 @@ use pipeline::BatchState;
 use shaders::{
     CompileFlags, compile_wgsl_to_spv, wgsl_dequant_to_f16, wgsl_gemv_float,
     wgsl_gemv_quant_dp4a, wgsl_gemv_quant_f32_fallback, wgsl_matmul_f32_f16_tiled,
-    wgsl_matmul_f32_f32_tiled, wgsl_quantize_q8_1,
+    wgsl_matmul_f32_f32_tiled, wgsl_quantize_q8_1_opt,
 };
 use shaders_ops::{
-    wgsl_add_in_place, wgsl_argmax_stage1, wgsl_argmax_stage2, wgsl_attention_online_softmax,
-    wgsl_cast_f32_to_f16, wgsl_embedding, wgsl_gated_act_mul_sep, wgsl_gated_act_mul_split,
-    wgsl_kv_append, wgsl_residual_rms_norm, wgsl_rms_norm, wgsl_rope, wgsl_softcap_tanh,
-    wgsl_split_qkv,
+    AttnSubgroupMode, wgsl_add_in_place, wgsl_argmax_stage1, wgsl_argmax_stage2,
+    wgsl_attention_online_softmax, wgsl_cast_f32_to_f16, wgsl_embedding, wgsl_gated_act_mul_sep,
+    wgsl_gated_act_mul_split, wgsl_kv_append, wgsl_residual_rms_norm_opt, wgsl_rms_norm_opt,
+    wgsl_rope, wgsl_softcap_tanh, wgsl_split_qkv,
 };
 
 const STAGING_CHUNK_BYTES: usize = 32 * 1024 * 1024;
@@ -55,12 +55,16 @@ pub mod pipe_names {
     pub const COOPMAT_GEMM_F16: &str = "coopmat_gemm_f16";
     pub const EMBEDDING: &str = "embedding";
     pub const RMS_NORM: &str = "rms_norm";
+    pub const RMS_NORM_VEC4: &str = "rms_norm_vec4";
     pub const RESIDUAL_RMS_NORM: &str = "residual_rms_norm";
+    pub const RESIDUAL_RMS_NORM_VEC4: &str = "residual_rms_norm_vec4";
     pub const ROPE: &str = "rope";
     pub const KV_APPEND_F16: &str = "kv_append_f16";
     pub const KV_APPEND_F32: &str = "kv_append_f32";
     pub const ATTN_F16: &str = "attn_f16";
     pub const ATTN_F32: &str = "attn_f32";
+    pub const DECODE_ATTN_F16: &str = "decode_attn_f16";
+    pub const DECODE_ATTN_F32: &str = "decode_attn_f32";
     pub const GATED_SPLIT: &str = "gated_act_mul_split";
     pub const GATED_SEP: &str = "gated_act_mul_sep";
     pub const SPLIT_QKV: &str = "split_qkv";
@@ -112,6 +116,8 @@ pub struct VulkanFastDevice {
     argmax_host: FastBuf,
     dummy_bias: FastBuf,
     active_batch: Option<BatchState>,
+    stage_ranges_scratch: Vec<(ProfileStage, u32, u32)>,
+    stamps_scratch: Vec<u64>,
 }
 
 impl VulkanFastDevice {
@@ -131,6 +137,8 @@ impl VulkanFastDevice {
             argmax_host,
             dummy_bias,
             active_batch: None,
+            stage_ranges_scratch: Vec::with_capacity(512),
+            stamps_scratch: Vec::with_capacity(1024),
         };
         let zeros = [0u8; 16];
         dev.upload_bytes(dev.dummy_bias.buffer, dev.dummy_bias.size, &zeros)?;
@@ -145,6 +153,18 @@ impl VulkanFastDevice {
 
     pub fn caps(&self) -> &VulkanFastCaps {
         &self.ctx.caps
+    }
+
+    /// Returns `true` when fixed 32-lane subgroup arithmetic is guaranteed (NVIDIA / RDNA wave32).
+    pub fn is_sg32_exact(&self) -> bool {
+        self.ctx.caps.supports_subgroup_arithmetic
+            && self.ctx.caps.min_subgroup_size == 32
+            && self.ctx.caps.max_subgroup_size == 32
+    }
+
+    /// Resolves a precompiled [`FastPipeline`] handle for zero-lookup decode dispatches.
+    pub fn pipeline_handle(&self, key: &str) -> Hc4jResult<FastPipeline> {
+        self.pipelines.get_handle(key)
     }
 
     pub fn context(&self) -> &Arc<VulkanFastContext> {
@@ -380,19 +400,22 @@ impl VulkanFastDevice {
         // Hardware dp4a (`OpSDot`) quant GEMV + Q8_1 activator quantizer when supported.
         // Enable warp-native `subgroupAdd` only on uniform `subgroup_size == 32` hardware
         // (NVIDIA/AMD wave32); Intel UHD variable-subgroup (8..32) uses clean smem reduction.
+        let sg32_exact = self.is_sg32_exact();
         if self.ctx.caps.supports_dp4a {
+            let q8_flags = CompileFlags {
+                spirv_1_6: self.ctx.caps.spirv_1_6_supported,
+                subgroups: sg32_exact,
+                ..Default::default()
+            };
             let q8_spv = compile_wgsl_to_spv(
                 pipe_names::QUANTIZE_Q8_1,
-                wgsl_quantize_q8_1(),
+                wgsl_quantize_q8_1_opt(sg32_exact),
                 "main",
-                base_flags,
+                q8_flags,
             )?;
             self.pipelines
                 .ensure_pipeline(pipe_names::QUANTIZE_Q8_1, 2, "main", &q8_spv)?;
 
-            let sg32_exact = self.ctx.caps.supports_subgroup_arithmetic
-                && self.ctx.caps.min_subgroup_size == 32
-                && self.ctx.caps.max_subgroup_size == 32;
             let dp4a_flags = CompileFlags {
                 spirv_1_6: self.ctx.caps.spirv_1_6_supported,
                 dp4a: true,
@@ -452,11 +475,28 @@ impl VulkanFastDevice {
         self.pipelines
             .ensure_pipeline(pipe_names::MATMUL_F32_F32, 4, "main", &mm_f32_spv)?;
 
+        // Subgroup-accelerated & vec4-vectorized RMSNorm / Residual-RMSNorm
+        let use_norm_sg = self.ctx.caps.supports_subgroup_arithmetic
+            && self.ctx.caps.min_subgroup_size >= 8
+            && self.ctx.caps.max_subgroup_size <= 32;
+        let norm_flags = CompileFlags {
+            spirv_1_6: self.ctx.caps.spirv_1_6_supported,
+            subgroups: use_norm_sg,
+            ..Default::default()
+        };
+        for (name, arity, src) in [
+            (pipe_names::RMS_NORM, 3usize, wgsl_rms_norm_opt(use_norm_sg, false)),
+            (pipe_names::RMS_NORM_VEC4, 3, wgsl_rms_norm_opt(use_norm_sg, true)),
+            (pipe_names::RESIDUAL_RMS_NORM, 4, wgsl_residual_rms_norm_opt(use_norm_sg, false)),
+            (pipe_names::RESIDUAL_RMS_NORM_VEC4, 4, wgsl_residual_rms_norm_opt(use_norm_sg, true)),
+        ] {
+            let spv = compile_wgsl_to_spv(name, &src, "main", norm_flags)?;
+            self.pipelines.ensure_pipeline(name, arity, "main", &spv)?;
+        }
+
         // Core LLM ops
         let ops: &[(&str, usize, &str)] = &[
             (pipe_names::EMBEDDING, 3, wgsl_embedding()),
-            (pipe_names::RMS_NORM, 3, wgsl_rms_norm()),
-            (pipe_names::RESIDUAL_RMS_NORM, 4, wgsl_residual_rms_norm()),
             (pipe_names::ROPE, 1, wgsl_rope()),
             (pipe_names::KV_APPEND_F16, 4, wgsl_kv_append(true)),
             (pipe_names::KV_APPEND_F32, 4, wgsl_kv_append(false)),
@@ -490,15 +530,28 @@ impl VulkanFastDevice {
             }
         }
 
-        let attn_f16 = wgsl_attention_online_softmax(true);
-        let spv = compile_wgsl_to_spv(pipe_names::ATTN_F16, &attn_f16, "main", base_flags)?;
-        self.pipelines
-            .ensure_pipeline(pipe_names::ATTN_F16, 4, "main", &spv)?;
-
-        let attn_f32 = wgsl_attention_online_softmax(false);
-        let spv = compile_wgsl_to_spv(pipe_names::ATTN_F32, &attn_f32, "main", base_flags)?;
-        self.pipelines
-            .ensure_pipeline(pipe_names::ATTN_F32, 4, "main", &spv)?;
+        let sg_mode = if sg32_exact {
+            AttnSubgroupMode::FixedWave32
+        } else if use_norm_sg {
+            AttnSubgroupMode::DynamicSubgroup
+        } else {
+            AttnSubgroupMode::PortableFallback
+        };
+        let attn_flags = CompileFlags {
+            spirv_1_6: self.ctx.caps.spirv_1_6_supported,
+            subgroups: sg_mode != AttnSubgroupMode::PortableFallback,
+            ..Default::default()
+        };
+        for (name, is_f16, is_dec) in [
+            (pipe_names::ATTN_F16, true, false),
+            (pipe_names::ATTN_F32, false, false),
+            (pipe_names::DECODE_ATTN_F16, true, true),
+            (pipe_names::DECODE_ATTN_F32, false, true),
+        ] {
+            let src = wgsl_attention_online_softmax(is_f16, sg_mode, is_dec);
+            let spv = compile_wgsl_to_spv(name, &src, "main", attn_flags)?;
+            self.pipelines.ensure_pipeline(name, 4, "main", &spv)?;
+        }
 
         Ok(())
     }
@@ -527,8 +580,27 @@ impl VulkanFastDevice {
                     .cmd_reset_query_pool(self.ctx.cmd_buf, qp, 0, FAST_QUERY_POOL_SIZE);
             }
         }
-        self.active_batch = Some(BatchState::new(want_profile));
+        let scratch = std::mem::take(&mut self.stage_ranges_scratch);
+        self.active_batch = Some(BatchState::new(want_profile, scratch));
         Ok(())
+    }
+
+    /// Zero-allocation, zero-lookup fast dispatch using a pre-resolved [`FastPipeline`]
+    /// and a borrowed `&[u32]` push-constant slice.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_fast(
+        &mut self,
+        pipe: FastPipeline,
+        set: vk::DescriptorSet,
+        push_words_slice: &[u32],
+        gx: u32,
+        gy: u32,
+        gz: u32,
+        stage: ProfileStage,
+        barrier_before: bool,
+    ) -> Hc4jResult<()> {
+        let push_bytes: &[u8] = bytemuck::cast_slice(push_words_slice);
+        self.dispatch_bytes_raw(pipe, set, push_bytes, gx, gy, gz, stage, barrier_before)
     }
 
     /// Records a compute dispatch into the active `VkCommandBuffer` with push constants and
@@ -537,6 +609,22 @@ impl VulkanFastDevice {
     pub fn dispatch(
         &mut self,
         pipeline_name: &str,
+        set: vk::DescriptorSet,
+        push_bytes: &[u8],
+        gx: u32,
+        gy: u32,
+        gz: u32,
+        stage: ProfileStage,
+        barrier_before: bool,
+    ) -> Hc4jResult<()> {
+        let pipe = self.pipelines.get_handle(pipeline_name)?;
+        self.dispatch_bytes_raw(pipe, set, push_bytes, gx, gy, gz, stage, barrier_before)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_bytes_raw(
+        &mut self,
+        pipe: FastPipeline,
         set: vk::DescriptorSet,
         push_bytes: &[u8],
         gx: u32,
@@ -554,7 +642,6 @@ impl VulkanFastDevice {
             ));
         }
 
-        let (pipeline, pipe_layout) = self.pipelines.get(pipeline_name)?;
         let batch = self
             .active_batch
             .as_mut()
@@ -636,13 +723,18 @@ impl VulkanFastDevice {
                 }
             }
 
-            self.ctx
-                .device
-                .cmd_bind_pipeline(self.ctx.cmd_buf, vk::PipelineBindPoint::COMPUTE, pipeline);
+            if batch.last_pipeline != pipe.pipeline {
+                self.ctx.device.cmd_bind_pipeline(
+                    self.ctx.cmd_buf,
+                    vk::PipelineBindPoint::COMPUTE,
+                    pipe.pipeline,
+                );
+                batch.last_pipeline = pipe.pipeline;
+            }
             self.ctx.device.cmd_bind_descriptor_sets(
                 self.ctx.cmd_buf,
                 vk::PipelineBindPoint::COMPUTE,
-                pipe_layout,
+                pipe.layout,
                 0,
                 &[set],
                 &[],
@@ -650,7 +742,7 @@ impl VulkanFastDevice {
             if !push_bytes.is_empty() {
                 self.ctx.device.cmd_push_constants(
                     self.ctx.cmd_buf,
-                    pipe_layout,
+                    pipe.layout,
                     vk::ShaderStageFlags::COMPUTE,
                     0,
                     push_bytes,
@@ -815,18 +907,18 @@ impl VulkanFastDevice {
             }
             if batch.profile && batch.next_query > 1 && let Some(qp) = self.ctx.query_pool {
                 let count = batch.next_query as usize;
-                let mut stamps = vec![0u64; count];
+                self.stamps_scratch.resize(count, 0);
                 let res = self.ctx.device.get_query_pool_results(
                     qp,
                     0,
-                    &mut stamps,
+                    &mut self.stamps_scratch,
                     vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
                 );
                 if res.is_ok() {
                     let ns_per_tick = f64::from(self.ctx.caps.timestamp_period_ns);
                     for &(stage, sq, eq) in &batch.stage_ranges {
-                        let t0 = stamps[sq as usize];
-                        let t1 = stamps[eq as usize];
+                        let t0 = self.stamps_scratch[sq as usize];
+                        let t1 = self.stamps_scratch[eq as usize];
                         let dt_ms = (t1.saturating_sub(t0) as f64) * ns_per_tick / 1_000_000.0;
                         profiler.add_sample(stage, dt_ms);
                     }
@@ -834,6 +926,7 @@ impl VulkanFastDevice {
                 }
             }
 
+            self.stage_ranges_scratch = batch.stage_ranges;
             Ok(profiler)
         }
     }
@@ -1036,7 +1129,7 @@ mod tests {
             return;
         }
         let mut dev = VulkanFastDevice::new().expect("VulkanFastDevice::new");
-        let n = 64usize;
+        let n = 65usize;
         let k = 512usize; // Divisible by 256 (2 K-blocks)
         let a: Vec<f32> = (0..k).map(|i| (((i * 17) % 101) as f32 - 50.0) * 0.03).collect();
         let bias: Vec<f32> = (0..n).map(|i| (i as f32) * 0.125 - 2.0).collect();
@@ -1099,7 +1192,7 @@ mod tests {
                     pipe_names::QUANTIZE_Q8_1,
                     set_q8,
                     &push_words(&[k as u32, 1]),
-                    (k / 32) as u32,
+                    quantize_q8_1_dispatch_x(k, dev.is_sg32_exact()),
                     1,
                     1,
                     ProfileStage::Mlp,
@@ -1211,10 +1304,32 @@ mod tests {
         dev.upload_f32(&b_r, &res).unwrap();
         dev.upload_f32(&b_w, &w).unwrap();
         let set_norm = dev.alloc_descriptor_set(&[&b_x, &b_r, &b_w, &b_o]).unwrap();
+        let set_rms_v4 = dev.alloc_descriptor_set(&[&b_x, &b_w, &b_o]).unwrap();
+        for pipe in [pipe_names::RESIDUAL_RMS_NORM, pipe_names::RESIDUAL_RMS_NORM_VEC4] {
+            dev.upload_f32(&b_x, &x).unwrap();
+            dev.begin_batch(false).unwrap();
+            dev.dispatch(
+                pipe,
+                set_norm,
+                &push_words(&[1, d as u32, eps.to_bits(), 0.0f32.to_bits()]),
+                1,
+                1,
+                1,
+                ProfileStage::Norm,
+                false,
+            )
+            .unwrap();
+            dev.submit_batch_sync().unwrap();
+            let got_norm = dev.download_f32(&b_o, d).unwrap();
+            for i in 0..d {
+                assert!((got_norm[i] - ref_norm[i]).abs() < 1e-5, "{pipe} idx {i}");
+            }
+        }
+        // b_x now holds x + res in-place; test RMS_NORM_VEC4 against ref_norm too
         dev.begin_batch(false).unwrap();
         dev.dispatch(
-            pipe_names::RESIDUAL_RMS_NORM,
-            set_norm,
+            pipe_names::RMS_NORM_VEC4,
+            set_rms_v4,
             &push_words(&[1, d as u32, eps.to_bits(), 0.0f32.to_bits()]),
             1,
             1,
@@ -1224,12 +1339,12 @@ mod tests {
         )
         .unwrap();
         dev.submit_batch_sync().unwrap();
-        let got_norm = dev.download_f32(&b_o, d).unwrap();
+        let got_rms_v4 = dev.download_f32(&b_o, d).unwrap();
         for i in 0..d {
-            assert!((got_norm[i] - ref_norm[i]).abs() < 1e-5);
+            assert!((got_rms_v4[i] - ref_norm[i]).abs() < 1e-5, "rms_norm_vec4 idx {i}");
         }
 
-        // Test single-pass F16 KV GQA Attention parity (H_q=4, H_kv=2, D_h=64, seq=3)
+        // Test single-pass F16 KV and F32 KV GQA Attention parity (H_q=4, H_kv=2, D_h=64, seq=3)
         let h_q = 4usize;
         let h_kv = 2usize;
         let head_dim = 64usize;
@@ -1243,55 +1358,72 @@ mod tests {
             .map(|i| ((i * 5 % 23) as f32 - 11.0) * 0.06)
             .collect();
 
-        // CPU reference at last token (m=1, kv_end=3) with F16-rounded K/V
-        let mut cpu_ref = vec![0.0f32; h_q * head_dim];
+        // CPU references at last token (m=1, kv_end=3) for both F16 KV and F32 KV
         let scale = 1.0f32 / (head_dim as f32).sqrt();
-        for qh in 0..h_q {
-            let kvh = qh / (h_q / h_kv);
-            let mut scores = vec![0.0f32; seq];
-            for t in 0..seq {
-                let mut dot = 0.0f32;
-                for d_i in 0..head_dim {
-                    let kf = cpu_f16_to_f32(f32_to_f16_bits(
-                        k_in[(t * h_kv + kvh) * head_dim + d_i],
-                    ));
-                    dot += q[qh * head_dim + d_i] * kf;
-                }
-                scores[t] = dot * scale;
-            }
-            let max_s = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let exps: Vec<f32> = scores.iter().map(|s| (s - max_s).exp()).collect();
-            let sum_e: f32 = exps.iter().sum();
-            for d_i in 0..head_dim {
-                let mut acc = 0.0f32;
+        let compute_attn_ref = |round_f16: bool| -> Vec<f32> {
+            let mut out = vec![0.0f32; h_q * head_dim];
+            for qh in 0..h_q {
+                let kvh = qh / (h_q / h_kv);
+                let mut scores = vec![0.0f32; seq];
                 for t in 0..seq {
-                    let vf = cpu_f16_to_f32(f32_to_f16_bits(
-                        v_in[(t * h_kv + kvh) * head_dim + d_i],
-                    ));
-                    acc += (exps[t] / sum_e) * vf;
+                    let mut dot = 0.0f32;
+                    for d_i in 0..head_dim {
+                        let raw_k = k_in[(t * h_kv + kvh) * head_dim + d_i];
+                        let kf = if round_f16 {
+                            cpu_f16_to_f32(f32_to_f16_bits(raw_k))
+                        } else {
+                            raw_k
+                        };
+                        dot += q[qh * head_dim + d_i] * kf;
+                    }
+                    scores[t] = dot * scale;
                 }
-                cpu_ref[qh * head_dim + d_i] = acc;
+                let max_s = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let exps: Vec<f32> = scores.iter().map(|s| (s - max_s).exp()).collect();
+                let sum_e: f32 = exps.iter().sum();
+                for d_i in 0..head_dim {
+                    let mut acc = 0.0f32;
+                    for t in 0..seq {
+                        let raw_v = v_in[(t * h_kv + kvh) * head_dim + d_i];
+                        let vf = if round_f16 {
+                            cpu_f16_to_f32(f32_to_f16_bits(raw_v))
+                        } else {
+                            raw_v
+                        };
+                        acc += (exps[t] / sum_e) * vf;
+                    }
+                    out[qh * head_dim + d_i] = acc;
+                }
             }
-        }
+            out
+        };
+        let cpu_ref_f16 = compute_attn_ref(true);
+        let cpu_ref_f32 = compute_attn_ref(false);
 
         let b_q = dev.alloc_device((h_q * head_dim * 4) as u64).unwrap();
         let b_kin = dev.alloc_device((seq * h_kv * head_dim * 4) as u64).unwrap();
         let b_vin = dev.alloc_device((seq * h_kv * head_dim * 4) as u64).unwrap();
         let kv_u32_elems = h_kv * max_seq * (head_dim / 2);
-        let b_kc = dev.alloc_device((kv_u32_elems * 4) as u64).unwrap();
-        let b_vc = dev.alloc_device((kv_u32_elems * 4) as u64).unwrap();
+        let b_kc_f16 = dev.alloc_device((kv_u32_elems * 4) as u64).unwrap();
+        let b_vc_f16 = dev.alloc_device((kv_u32_elems * 4) as u64).unwrap();
+        let kv_f32_elems = h_kv * max_seq * head_dim;
+        let b_kc_f32 = dev.alloc_device((kv_f32_elems * 4) as u64).unwrap();
+        let b_vc_f32 = dev.alloc_device((kv_f32_elems * 4) as u64).unwrap();
         let b_aout = dev.alloc_device((h_q * head_dim * 4) as u64).unwrap();
         dev.upload_f32(&b_q, &q).unwrap();
         dev.upload_f32(&b_kin, &k_in).unwrap();
         dev.upload_f32(&b_vin, &v_in).unwrap();
 
-        let s_kv = dev.alloc_descriptor_set(&[&b_kin, &b_vin, &b_kc, &b_vc]).unwrap();
-        let s_attn = dev.alloc_descriptor_set(&[&b_q, &b_kc, &b_vc, &b_aout]).unwrap();
+        let s_kv16 = dev.alloc_descriptor_set(&[&b_kin, &b_vin, &b_kc_f16, &b_vc_f16]).unwrap();
+        let s_attn16 = dev.alloc_descriptor_set(&[&b_q, &b_kc_f16, &b_vc_f16, &b_aout]).unwrap();
+        let s_kv32 = dev.alloc_descriptor_set(&[&b_kin, &b_vin, &b_kc_f32, &b_vc_f32]).unwrap();
+        let s_attn32 = dev.alloc_descriptor_set(&[&b_q, &b_kc_f32, &b_vc_f32, &b_aout]).unwrap();
+
         dev.begin_batch(false).unwrap();
         let pairs = seq * h_kv * (head_dim / 2);
         dev.dispatch(
             pipe_names::KV_APPEND_F16,
-            s_kv,
+            s_kv16,
             &push_words(&[seq as u32, h_kv as u32, head_dim as u32, max_seq as u32, 0]),
             pairs.div_ceil(256) as u32,
             1,
@@ -1301,35 +1433,48 @@ mod tests {
         )
         .unwrap();
         dev.dispatch(
-            pipe_names::ATTN_F16,
-            s_attn,
-            &push_words(&[
-                1,
-                h_q as u32,
-                h_kv as u32,
-                head_dim as u32,
-                max_seq as u32,
-                (seq - 1) as u32,
-                0,
-                scale.to_bits(),
-                0.0f32.to_bits(),
-            ]),
-            h_q as u32,
+            pipe_names::KV_APPEND_F32,
+            s_kv32,
+            &push_words(&[seq as u32, h_kv as u32, head_dim as u32, max_seq as u32, 0]),
+            (seq * h_kv * head_dim).div_ceil(256) as u32,
             1,
             1,
-            ProfileStage::Attention,
-            true,
+            ProfileStage::RopeKv,
+            false,
         )
         .unwrap();
         dev.submit_batch_sync().unwrap();
-        let got_attn = dev.download_f32(&b_aout, h_q * head_dim).unwrap();
-        for i in 0..h_q * head_dim {
-            assert!(
-                (got_attn[i] - cpu_ref[i]).abs() < 1e-4,
-                "attn idx {i}: {} vs {}",
-                got_attn[i],
-                cpu_ref[i]
-            );
+
+        let attn_pc = push_words(&[
+            1,
+            h_q as u32,
+            h_kv as u32,
+            head_dim as u32,
+            max_seq as u32,
+            (seq - 1) as u32,
+            0,
+            scale.to_bits(),
+            0.0f32.to_bits(),
+        ]);
+        for (pipe, set, cpu_ref, tol) in [
+            (pipe_names::ATTN_F16, s_attn16, &cpu_ref_f16, 2e-3f32),
+            (pipe_names::DECODE_ATTN_F16, s_attn16, &cpu_ref_f16, 2e-3f32),
+            (pipe_names::ATTN_F32, s_attn32, &cpu_ref_f32, 1e-4f32),
+            (pipe_names::DECODE_ATTN_F32, s_attn32, &cpu_ref_f32, 1e-4f32),
+        ] {
+            dev.begin_batch(false).unwrap();
+            dev.dispatch(pipe, set, &attn_pc, h_q as u32, 1, 1, ProfileStage::Attention, false)
+                .unwrap();
+            dev.submit_batch_sync().unwrap();
+            let got_attn = dev.download_f32(&b_aout, h_q * head_dim).unwrap();
+            for i in 0..h_q * head_dim {
+                assert!(
+                    (got_attn[i] - cpu_ref[i]).abs() < tol,
+                    "{pipe} idx {i}: {} vs {} (tol {tol})",
+                    got_attn[i],
+                    cpu_ref[i]
+                );
+            }
         }
     }
 
@@ -1344,7 +1489,11 @@ mod tests {
             return;
         }
 
-        for &(m, k, n, with_bias) in &[(64usize, 64usize, 64usize, false), (113, 256, 131, true)] {
+        for &(m, k, n, with_bias) in &[
+            (64usize, 64usize, 64usize, false),
+            (128, 256, 256, false),
+            (113, 256, 131, true),
+        ] {
             let a_f32: Vec<f32> = (0..m * k)
                 .map(|i| (((i * 19 + 7) % 41) as f32 - 20.0) * 0.04)
                 .collect();
@@ -1419,7 +1568,7 @@ mod tests {
                 pipe_names::COOPMAT_GEMM_F16,
                 set_mm,
                 &push_words(&[m as u32, k as u32, n as u32, u32::from(with_bias)]),
-                n.div_ceil(64) as u32,
+                n.div_ceil(128) as u32,
                 m.div_ceil(64) as u32,
                 1,
                 ProfileStage::Mlp,

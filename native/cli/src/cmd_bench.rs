@@ -73,15 +73,39 @@ impl BenchReport {
             (Some(p), Some(d)) => format!("{p:.1} / {d:.1} tok/s"),
             _ => "—".to_owned(),
         };
+        let vf_f16 = self.vulkan_fast_gemv.iter().find(|e| e.label == "F16");
+        let vf_q4k = self.vulkan_fast_gemv.iter().find(|e| e.label == "Q4_K");
+        let (best_f16_ms, best_f16_gbps) = match vf_f16 {
+            Some(e) if e.gbps > self.f16_gemv_gbps => (e.ms, e.gbps),
+            _ => (self.f16_gemv_ms, self.f16_gemv_gbps),
+        };
+        let (best_q4k_ms, best_q4k_gbps) = match vf_q4k {
+            Some(e) if e.gbps > self.q4_k_gemv_gbps => (e.ms, e.gbps),
+            _ => (self.q4_k_gemv_ms, self.q4_k_gemv_gbps),
+        };
+        let best_q4k_speedup = if best_q4k_ms > 0.0 {
+            best_f16_ms / best_q4k_ms
+        } else {
+            self.q4_k_speedup
+        };
+        let backend_col = if !self.vulkan_fast_gemv.is_empty() {
+            format!("{}/Vulkan-Fast", self.backend)
+        } else {
+            self.backend.clone()
+        };
+        let gemm_col = match self.coopmat_tflops {
+            Some(tf) => format!("{:.2} TF (CoopMat {:.1} TF)", self.fp32_gemm_tflops, tf),
+            None => format!("{:.2} TF", self.fp32_gemm_tflops),
+        };
         format!(
-            "| {} | {} | {} | {:.2} TF | {:.1} GB/s | {:.1} GB/s ({:.2}x) | {} | {} |",
+            "| {} | {} | {} | {} | {:.1} GB/s | {:.1} GB/s ({:.2}x) | {} | {} |",
             self.adapter,
-            self.backend,
+            backend_col,
             self.os_arch,
-            self.fp32_gemm_tflops,
-            self.f16_gemv_gbps,
-            self.q4_k_gemv_gbps,
-            self.q4_k_speedup,
+            gemm_col,
+            best_f16_gbps,
+            best_q4k_gbps,
+            best_q4k_speedup,
             coll_col,
             model_col
         )
@@ -513,6 +537,7 @@ fn bench_vulkan_fast_gemv_suite(dim: usize, iters: usize, batch: usize) -> Vec<V
     {
         use hc4rs::vulkan_fast::{
             ProfileStage, VulkanFastDevice, gemv_dp4a_rows_per_wg, pipe_names, push_words,
+            quantize_q8_1_dispatch_x,
         };
 
         if !hc4rs::vulkan_fast::is_available() {
@@ -522,6 +547,7 @@ fn bench_vulkan_fast_gemv_suite(dim: usize, iters: usize, batch: usize) -> Vec<V
             return Vec::new();
         };
         let use_dp4a = dev.caps().supports_dp4a;
+        let sg32_exact = dev.is_sg32_exact();
         let Ok(buf_a) = dev.alloc_device((dim * 4) as u64) else {
             return Vec::new();
         };
@@ -621,7 +647,7 @@ fn bench_vulkan_fast_gemv_suite(dim: usize, iters: usize, batch: usize) -> Vec<V
                         pipe_names::QUANTIZE_Q8_1,
                         set_q8,
                         &push_words(&[dim as u32, 1]),
-                        (dim / 32) as u32,
+                        quantize_q8_1_dispatch_x(dim, sg32_exact),
                         1,
                         1,
                         ProfileStage::Mlp,
@@ -650,7 +676,7 @@ fn bench_vulkan_fast_gemv_suite(dim: usize, iters: usize, batch: usize) -> Vec<V
                             pipe_names::QUANTIZE_Q8_1,
                             set_q8,
                             &push_words(&[dim as u32, 1]),
-                            (dim / 32) as u32,
+                            quantize_q8_1_dispatch_x(dim, sg32_exact),
                             1,
                             1,
                             ProfileStage::Mlp,
@@ -715,37 +741,44 @@ fn bench_vulkan_fast_coopmat_gemm(dim: usize, iters: usize) -> Option<(f64, f64)
             .alloc_linear_descriptor_set(&buf_a, &buf_b, None, &buf_out, false)
             .ok()?;
         let pc = push_words(&[dim as u32, dim as u32, dim as u32, 0]);
-        let g = (dim as u32).div_ceil(64);
+        let gx = (dim as u32).div_ceil(128);
+        let gy = (dim as u32).div_ceil(64);
+        const COOP_WARMUP: usize = 3;
+        const COOP_BATCH: usize = 10;
 
         if dev.begin_batch(false).is_ok() {
-            let _ = dev.dispatch(
-                pipe_names::COOPMAT_GEMM_F16,
-                set,
-                &pc,
-                g,
-                g,
-                1,
-                ProfileStage::Mlp,
-                false,
-            );
+            for _ in 0..COOP_WARMUP {
+                let _ = dev.dispatch(
+                    pipe_names::COOPMAT_GEMM_F16,
+                    set,
+                    &pc,
+                    gx,
+                    gy,
+                    1,
+                    ProfileStage::Mlp,
+                    false,
+                );
+            }
             let _ = dev.submit_batch_sync();
         }
         let mut times = Vec::with_capacity(iters.max(1));
         for _ in 0..iters.max(1) {
             let t0 = Instant::now();
             if dev.begin_batch(false).is_ok() {
-                let _ = dev.dispatch(
-                    pipe_names::COOPMAT_GEMM_F16,
-                    set,
-                    &pc,
-                    g,
-                    g,
-                    1,
-                    ProfileStage::Mlp,
-                    false,
-                );
+                for _ in 0..COOP_BATCH {
+                    let _ = dev.dispatch(
+                        pipe_names::COOPMAT_GEMM_F16,
+                        set,
+                        &pc,
+                        gx,
+                        gy,
+                        1,
+                        ProfileStage::Mlp,
+                        false,
+                    );
+                }
                 if dev.submit_batch_sync().is_ok() {
-                    times.push(t0.elapsed().as_secs_f64() * 1000.0);
+                    times.push((t0.elapsed().as_secs_f64() * 1000.0) / COOP_BATCH as f64);
                 }
             }
         }
