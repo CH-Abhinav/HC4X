@@ -79,6 +79,9 @@ jobs:
           distribution: temurin
           java-version: "25"
 
+      - name: Set up Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
         with:
@@ -177,6 +180,9 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
+
+      - name: Set up Gradle cache
+        uses: gradle/actions/setup-gradle@v4
 
       - name: Set up Rust stable & Python 3.12
         uses: dtolnay/rust-toolchain@stable

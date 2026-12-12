@@ -69,6 +69,9 @@ jobs:
           distribution: temurin
           java-version: "25"
 
+      - name: Set up Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
       - name: Set up Python 3.12 and NumPy
         uses: actions/setup-python@v5
         with:
@@ -100,8 +103,20 @@ jobs:
         run: |
           set -o pipefail
           chmod +x gradlew
-          rc=0
-          ./gradlew :core:test :examples:test :core:javadoc :examples:javadoc :benchmarks:compileJmhJava :core:jar :core:nativeJar --no-daemon -PskipRustBuild=true 2>&1 | tee /tmp/lavapipe-gradle.log || rc=$?
+          rc=1
+          for attempt in 1 2 3; do
+            rc=0
+            ./gradlew :core:test :examples:test :core:javadoc :examples:javadoc :benchmarks:compileJmhJava :core:jar :core:nativeJar --no-daemon -PskipRustBuild=true 2>&1 | tee /tmp/lavapipe-gradle.log || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              break
+            fi
+            if [ "$attempt" -lt 3 ] && grep -qE "status code 429|Could not GET|Could not HEAD|Read timed out" /tmp/lavapipe-gradle.log; then
+              echo "::warning title=Transient Gradle download error (attempt $attempt/3)::Retrying in $((attempt * 5))s..."
+              sleep $((attempt * 5))
+            else
+              break
+            fi
+          done
           if [ "$rc" -ne 0 ]; then
             echo "::error title=Lavapipe Gradle failed (exit $rc)::Checking failure summary..."
             grep -nE "FAILED|AssertionFailedError|Exception|FAILURE:|What went wrong:|Execution failed" /tmp/lavapipe-gradle.log | head -n 8 | while IFS= read -r line; do
@@ -179,6 +194,9 @@ jobs:
           distribution: temurin
           java-version: "25"
 
+      - name: Set up Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
         with:
@@ -199,7 +217,24 @@ jobs:
         run: chmod +x gradlew
 
       - name: Run Gradle cross-OS compilation, Javadoc, and nativeJar
-        run: ./gradlew :core:compileJava :core:compileTestJava :core:javadoc :examples:compileJava :benchmarks:compileJmhJava :core:nativeJar --no-daemon -PskipRustBuild=true
+        shell: bash
+        run: |
+          set -o pipefail
+          rc=1
+          for attempt in 1 2 3; do
+            rc=0
+            ./gradlew :core:compileJava :core:compileTestJava :core:javadoc :examples:compileJava :benchmarks:compileJmhJava :core:nativeJar --no-daemon -PskipRustBuild=true 2>&1 | tee /tmp/cross-gradle.log || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              break
+            fi
+            if [ "$attempt" -lt 3 ] && grep -qE "status code 429|Could not GET|Could not HEAD|Read timed out" /tmp/cross-gradle.log; then
+              echo "::warning title=Transient Gradle download error (attempt $attempt/3)::Retrying in $((attempt * 5))s..."
+              sleep $((attempt * 5))
+            else
+              break
+            fi
+          done
+          exit "$rc"
 
       - name: Build platform wheel cleanly via build_hc4py_wheel.py
         run: python3 scripts/build_hc4py_wheel.py --classifier ${{ matrix.classifier }} --native-lib ${{ matrix.lib_path }} --out-dir dist-wheels
