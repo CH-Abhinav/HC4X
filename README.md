@@ -1,201 +1,215 @@
-# HC4J — Heterogeneous Compute for Java
+# hc4x — Zero-CUDA Heterogeneous GPU Compute, Vulkan P2P Collectives & Multi-Language LLM Inference Engine
 
-**0.1.0** · Apache-2.0 · Windows / Linux / macOS · JDK 25 · see [CHANGELOG.md](CHANGELOG.md)
+[![CI](https://github.com/CH-Abhinav/HC4X/actions/workflows/ci.yml/badge.svg)](https://github.com/CH-Abhinav/HC4X/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+[![Rust MSRV 1.88](https://img.shields.io/badge/Rust-MSRV%201.88%20(2024)-orange.svg)](native/Cargo.toml)
+[![Java 25 Panama FFM](https://img.shields.io/badge/Java-25%20Panama%20FFM%20%2F%20JPMS-red.svg)](core/build.gradle)
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](sdks/python/pyproject.toml)
 
-GPU tensor execution for the JVM: a Rust `cdylib` built on [wgpu](https://wgpu.rs) with WGSL
-compute kernels, bound into Java 25 through the Panama Foreign Function & Memory API. No JNI, no
-native glue to compile, no CUDA. Tensors live in VRAM and are identified by an opaque `u64` handle;
-Java holds the handle, the Rust engine owns the memory.
+[Quickstart](#30-second-quickstart) • [Benchmarks](#benchmarks-zero-cuda-vs-llamacpp-vulkan--nccl) • [Hardware Leaderboard](HARDWARE.md) • [Architecture](#architecture) • [Docs](docs/README.md) • [SDK Authoring Guide](docs/contributing/sdk-authoring-guide.md)
 
-```java
-try (Tensor a = Tensor.fromArray(x, 1024, 1024);
-     Tensor b = Tensor.fromArray(y, 1024, 1024);
-     Tensor c = a.matmul(b)) {
-    float[] result = c.toFloatArray();
-}
-```
+**hc4x** is a zero-CUDA heterogeneous GPU tensor engine, bare-metal Vulkan compute & P2P collective runtime, exact heterogeneous workload scheduler, and native GGUF/Safetensors LLM inference stack written in safe Rust (`hc4rs`, `hc4x-llm`, `hc4x-cli`) with first-class **Java 25 Panama FFM** (`hc4j`) and **Python** (`hc4py`) SDKs.
 
-The engine runs on whatever the machine has — Direct3D 12 or Vulkan on Windows, Vulkan on Linux,
-Metal on macOS — and picks the most capable adapter it can find, preferring a discrete GPU.
+## Why hc4x?
 
-## What is in the box
+- **Bare-Metal Vulkan LLM Fast Path (`vulkan_fast`) + Portable `wgpu` Fallback:** On Linux/Windows Vulkan GPUs, `hc4x` executes single-`VkCommandBuffer` forward passes over raw `ash 0.38` using static pre-bound descriptor sets, `vkCmdPushConstants`, SPIR-V 1.6 `OpSDot` (`dp4a`) quantized GEMV, F16 KV-cache, and a pure-Rust zero-`glslang` `VK_KHR_cooperative_matrix` (`16×16×16` FP16→FP32) Tensor Core backend (including fused `Q4_K` direct-to-shared-memory GEMM), while seamlessly falling back to portable WGSL over `wgpu 30` on Apple Silicon (Metal), DX12, and non-`coopmat` GPUs (verified down to `shader_f16=false` Intel UHD 620 iGPUs).
+- **Topology-Aware Multi-GPU Collectives:** 3-tier automatic interconnect probing (Tier 1 `OPAQUE_FD` / `VK_EXT_external_memory_dma_buf` / `OPAQUE_WIN32` → Tier 1.5 `VK_EXT_external_memory_host` → Tier 2 staged channels, with timeline-semaphore latency probing), live payload integrity verification, dual-queue continuous spin-wait Ring AllReduce, and zero-parameter MST fast-island clustering.
+- **Never-OOM 3-Tier Memory & Exact Convex Optimizer:** VRAM → Host RAM → auto-deleting Disk spill slab allocator with epoch quarantine + Exact Theorems 1–4 ($O(N^2 2^N)$ bottleneck-TSP, MST dendrogram, 3-tier convex spilling with explicit Host CPU node + $O(m \log m)$ minimax, and Zero-Waste Split-KV Straggler Reclamation).
+- **Native GGUF (`Q4_0`/`Q8_0`/`Q4_K`/`Q6_K`) + Safetensors LLM Engine & OpenAI Server:** Standalone `hc4x` CLI (`run`, `serve`, `bench`, `info`) running Llama 3, Qwen2.5, Qwen3, Mistral, and Dense Gemma (2/3/4) with zero JVM or Python runtime required.
+- **Two-Tier Multi-Language Ecosystem:** Rust (`hc4rs`) and Java 25 (`hc4j`, pure `java.base` JPMS) as Tier-1 first-class runtimes; Python (`hc4py`) and community SDKs as thin, zero-business-logic wrappers over `native/include/hc4x.h` (116 C-ABI symbols) or `hc4j` (for JVM languages).
 
-| Area | Capability |
-| --- | --- |
-| Elementwise | 12 trigonometric, 5 exponential/log, 4 arithmetic ops, scalar arithmetic, f32 (plus i32 arithmetic), contiguous and strided |
-| Linear algebra | GEMM with register-tiled, shared-memory and GEMV kernels chosen per shape; in-VRAM transpose |
-| Neural networks | 7 activations (ReLU, leaky ReLU, ELU, GELU, SiLU, sigmoid, softplus), softmax and log-softmax, layer norm and RMS norm, cross entropy, bias broadcast, `linear` |
-| Reductions | sum, mean, max, min over a whole tensor or along the last axis; argmax/argmin; folded variants (`sum(x²)`, MSE) that need no intermediate tensor |
-| Collectives | Multi-GPU ring AllReduce with a bandwidth topology probe, spread across the machine's GPUs (loopback on a single-GPU box). Host-staged transport — see the limitations |
-| Kernel fusion | `a.lazy().sin().add(b).mul(c).eval()` compiles to one kernel: 4N bytes moved instead of 8N, one allocation instead of three. Activations fuse too |
-| Memory | Three-tier manager (VRAM → host RAM → disk) with LRU eviction, page-in on use, and streaming for tensors larger than the whole VRAM budget |
-| Allocation | Slab sub-allocation with epoch-based quarantine: 200 consecutive op outputs cost 0 driver allocations |
-| Batching | `GpuBatch` records many ops into one command buffer and one submission (20× for small ops) |
-| Robustness | Every native entry point is panic-guarded; wgpu validation and OOM errors surface as Java exceptions, never as a JVM abort |
+---
 
-See [docs/API.md](docs/API.md) for the Java API, [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how
-the engine works, and [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for measured numbers and tuning.
+## Benchmarks: Zero-CUDA vs. `llama.cpp` Vulkan & NCCL
 
-## Requirements
+All discrete-GPU numbers below were measured directly on **NVIDIA Tesla T4** (`15.2 GiB`, zero CUDA runtime in `hc4x`). See [HARDWARE.md](HARDWARE.md) and [docs/reference/performance.md](docs/reference/performance.md) for bare-metal `dp4a` micro-benchmarks, Intel UHD Graphics 620 measurements, and exact methodology.
 
-- **JDK 25** (or any JDK 22+ with the FFM API final; the build's toolchain is set to 25).
-- **Rust** stable with `cargo` (edition 2024).
-- A GPU with a working DX12, Vulkan or Metal driver. Integrated GPUs are fully supported; the
-  engine adapts its kernel choice and memory budget to the device class.
-- Gradle wrapper included. If Gradle cannot find your JDK 25 — it reads the Windows registry and
-  misses some installs — point it at the install explicitly in `~/.gradle/gradle.properties`:
+### 1. End-to-End LLM Inference vs. `llama.cpp` Vulkan (`b13171`) on 1× Tesla T4
 
-  ```properties
-  org.gradle.java.installations.paths=C:/Program Files/Java/jdk-25.0.4
-  ```
+Both runtimes evaluated warm with `Q4_K_M` GGUF weights and `F16` KV-cache (`S = 113` prompt tokens for `hc4x`; `llama-bench -ngl 99 -sm none -mg 0 -p 128 -n 64 -r 3` for `llama.cpp` Vulkan):
 
-## Build and run
+| Model (`Q4_K_M`, `F16` KV) | `hc4x` Vulkan-Fast (GPU-Only) | `llama.cpp` Vulkan (`b13171`) | Verdict |
+| :--- | :---: | :---: | :--- |
+| **Qwen2.5-1.5B Decode (`1,116 MiB`)** | **`138.2 tok/s`** (`6.69 ms/tok` GPU = `149.5 tok/s`) | `138.0 tok/s` | **`1.00×` parity** |
+| **Qwen3-4B Decode (`2,664 MiB`)** | **`64.5 tok/s`** (`14.53 ms/tok` GPU = `68.8 tok/s`) | `57.6 tok/s` | **`1.12×` (+12% faster Decode)** |
+| **Qwen2.5-1.5B Prefill (`S=113` warm)** | `2,421.7 tok/s` (`47 ms`; GPU `0.34 ms/tok` = `2,941 tok/s`) | `2,612.8 tok/s` avg (`3,504` warm) | `0.93×` avg / `0.84×` warm (`5.1×` over non-CoopMat) |
+| **Qwen3-4B Prefill (`S=113` warm)** | `938.0 tok/s` (`120 ms`; GPU `0.97 ms/tok` = `1,031 tok/s`) | `1,619.7 tok/s` (`NV_coopmat2`) | `0.58×` wall / `0.64×` GPU |
 
-The Gradle build compiles the Rust backend first (`cargo build --release`) and resolves the shared
-library at runtime by walking up from the working directory to `src/main/rust/target/release/`.
+**Tensor Core A/B Proof (1× Tesla T4, Qwen2.5-1.5B-Q4_K_M):** Pure-Rust `VK_KHR_cooperative_matrix` fused `Q4_K` boosts warm Prefill from `473.8 tok/s` (`HC4X_DISABLE_COOPMAT=1`) to **`2,421.7 tok/s` (`5.1×` speedup)** with zero `glslang` or C++ shader compiler dependencies.
+
+**Consumer iGPU Proof (Intel UHD Graphics 620, Windows `x86_64`, Vulkan `1.3.215`, `dp4a=true`, `coopmat=false`):** `SmolLM2-135M-Instruct` (`301 MiB` VRAM, `F16` KV) runs at **`213.6–234.8 tok/s` Prefill** and **`43.1 tok/s` Decode** (`1.81×` faster than the earlier `wgpu` baseline at `23.8 tok/s`).
+
+### 2. Bare-Metal `dp4a` & `VK_KHR_cooperative_matrix` Kernels (1× Tesla T4)
+
+| Kernel | Shape / Mode | Latency | Throughput |
+| :--- | :---: | :---: | :---: |
+| **`Vulkan-Fast` Q4_K `dp4a` GEMV** | `1×4096×4096` (`Q8_1 × Q4_K`) | `0.060 ms` | **`156.8 GB/s` (`2.58×` vs F16)** |
+| **`Vulkan-Fast` Q4_0 `dp4a` GEMV** | `1×4096×4096` (`Q8_1 × Q4_0`) | `0.062 ms` | **`151.7 GB/s`** |
+| **`Vulkan-Fast` Q8_0 `dp4a` GEMV** | `1×4096×4096` (`Q8_1 × Q8_0`) | `0.104 ms` | **`171.8–177.8 GB/s`** |
+| **`Vulkan-Fast` Q6_K `dp4a` GEMV** | `1×4096×4096` (`Q8_1 × Q6_K`) | `0.103 ms` | **`134.2 GB/s`** |
+| **`Vulkan-Fast` / `wgpu` F16 GEMV** | `1×4096×4096` | `0.169 ms` / `0.16 ms` | `198.75 GB/s` / `216.1–227.6 GB/s` |
+| **`Vulkan-Fast` CoopMat Q4_K GEMM** | `128×4096×4096` (fused SMEM) | `0.26 ms` | **`16.74 TFLOP/s` (`49.0 GB/s`)** |
+| **`Vulkan-Fast` CoopMat F16 GEMM** | `2048×2048×2048` (double-buffered) | `1.49 ms` | **`11.54 TFLOP/s`** |
+
+### 3. 2× Tesla T4 Collectives (`HOST_SHARED_DMA` vs. NCCL SHM) & PyTorch Comparisons (Kaggle Virtualized)
+
+> [!IMPORTANT]
+> **Measurement Caveats (Virtualized Multi-GPU & Uncompiled PyTorch):**
+> 1. On Kaggle's virtualized **2× NVIDIA Tesla T4** (`device_groups: 2`, `sizes=[1, 1]`), direct GPU-to-GPU PCIe P2P is blocked by the hypervisor/driver — NVIDIA's Vulkan `OPAQUE_FD` export/import succeeded without API errors yet returned silent corrupted reads (`idx=0, got=-1, expected=7.5`), which `hc4x`'s live sentinel integrity check rejected automatically, falling back to **Tier 1.5 `HOST_SHARED_DMA`**. Because direct P2P is unavailable there, **both NCCL SHM and `hc4x` traverse host shared memory (`~4–5 GB/s`)**, NOT bare-metal PCIe/NVLink (`~12–300 GB/s`).
+> 2. The **PyTorch CUDA FP16** baseline below is **uncompiled eager Hugging Face Transformers FP16**, not TensorRT-LLM, vLLM, or `torch.compile`. We compare raw `wgpu`/Vulkan FP16 + collective sync paths here; see Table 1 above for quantized `llama.cpp` Vulkan parity.
+
+| Workload (2× / 1× Kaggle Tesla T4) | CUDA / NCCL Baseline | `hc4x` Vulkan / `HOST_SHARED_DMA` | Notes |
+| :--- | :---: | :---: | :--- |
+| **Ring AllReduce (`64 MiB`, `slices=4`)** | NCCL SHM `16.67 ms` (`4.03 GB/s`) | **`14.71 ms` (`4.56 GB/s`, `+13.3%`)** | Both over host SHM; Tier 2 staged = `2.09 GB/s` |
+| **TP GEMM + AllReduce (`512×4096²` / `1024×4096²`)** | `5.38 ms` / `9.98 ms` | **`4.98 ms` / `8.37 ms`** | `max_abs_err = 3.43e-07` |
+| **TP GEMM + AllReduce (`2048×4096²` / `4096×4096²`)** | `13.78 ms` / `27.64 ms` | `15.10 ms` / `29.07 ms` | AllReduce sync `1.00×` / `1.11×` faster than NCCL SHM |
+| **FP32 GEMM (`1024³` / `2048³` / `4096³`)** | cuBLAS `0.65` / `4.02` / `33.18 ms` | `1.07` / `6.73` / `41.31 ms` (`3.33 TF`) | `80.3%` of cuBLAS at `4096³` (`max err 0.00e+00`) |
+| **Qwen2.5-1.5B FP16 (`S=126`, Java 25 `hc4j`)** | Eager HF PT `2,881.7` PP / `25.60` TG | `431.66` PP / **`38.65 tok/s` TG** | Uncompiled eager PyTorch baseline (`+51%` Decode) |
+
+Run `hc4x bench` on your own GPU and open a PR to add your row to [HARDWARE.md](HARDWARE.md)!
+
+---
+
+## 30-Second Quickstart
+
+### Standalone CLI (`hc4x`)
+
+Install the prebuilt binary on Linux/macOS or Windows, or run from source:
 
 ```bash
-./gradlew build          # Rust cdylib + Java classes + both GPU smoke suites
-./gradlew run            # the hc4j.test.Main demo
-./gradlew smokeTests     # 182 end-to-end GPU checks
-./gradlew jmh            # JMH microbenchmarks (see docs/PERFORMANCE.md)
+# Linux / macOS
+curl -fsSL https://raw.githubusercontent.com/CH-Abhinav/HC4X/main/scripts/install.sh | sh
 ```
-
-`check` depends on the smoke suites, so `build` needs a working GPU. Drop the
-`tasks.named('check').configure { dependsOn 'smokeTests' }` line in `build.gradle` to keep the GPU
-out of the default build.
-
-The Rust side has its own suite — 48 tests covering adapter ranking, the memory tiers, shader
-validation through naga, and GPU correctness against CPU references:
+```powershell
+# Windows (PowerShell)
+irm https://raw.githubusercontent.com/CH-Abhinav/HC4X/main/scripts/install.ps1 | iex
+```
 
 ```bash
-cargo test --release --manifest-path src/main/rust/Cargo.toml
+hc4x info
+hc4x run hf://Qwen/Qwen2.5-1.5B-Instruct-GGUF --prompt "Explain Vulkan cooperative matrices" --warmup --profile
+hc4x serve hf://Qwen/Qwen2.5-1.5B-Instruct-GGUF --port 8080 --kv-dtype f16
+hc4x bench --quick
 ```
 
-Java launches need `--enable-native-access=ALL-UNNAMED`; the Gradle tasks add it for you.
+Useful runtime flags & environment knobs for `hc4x run` / `hc4x serve`:
+- `--backend <auto|vulkan-fast|wgpu>` — auto-select bare-metal `ash` `vulkan-fast` on Linux/Windows Vulkan (`auto`, default) or force `wgpu`.
+- `--kv-dtype <f16|f32>` — `F16` KV cache by default (halves KV VRAM and doubles decode attention bandwidth).
+- `--profile` — prints CPU encode time and per-stage `VkQueryPool` GPU timestamps (`norm`, `qkv`, `rope_kv`, `attn`, `o_proj`, `mlp`, `lm_head`, `argmax`).
+- `--distributed [ranks]` — enables persistent zero-reupload Split-KV decode + Tensor-Parallel MLP across GPUs (`0` = auto-detect).
+- `HC4X_DISABLE_COOPMAT=1` — disables `VK_KHR_cooperative_matrix` Tensor Core prefill for A/B benchmarking against tiled WGSL.
 
-## Quick start
+Query the OpenAI-compatible server with streaming SSE or JSON:
+
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" \
+  -d '{"model":"qwen","messages":[{"role":"user","content":"Hello hc4x!"}],"stream":true}'
+```
+
+### Python (`hc4py`)
+
+```bash
+pip install "hc4py[numpy]"
+```
+
+```python
+import numpy as np
+import hc4py
+
+with hc4py.Tensor.from_numpy(np.random.randn(512, 512).astype(np.float32)) as a, \
+     hc4py.Tensor.from_numpy(np.random.randn(512, 512).astype(np.float32)) as b, \
+     hc4py.linalg.matmul(a, b) as c:
+    out = c.numpy()  # Zero-copy pointer upload/download over C ABI
+
+with hc4py.Collective(ranks=2) as col:
+    plan = hc4py.optimizer.plan_work(
+        col.device_profiles(), col.topology(),
+        hc4py.optimizer.WorkloadSpec(total_units=4096, flops_per_unit=1e7, bytes_per_unit=8192),
+    )
+```
+
+### Java 25 (`hc4j`)
+
+Coordinates: `io.github.ch-abhinav:hc4j:0.1.0` (launch JVM with `--enable-native-access=ALL-UNNAMED`).
 
 ```java
-import hc4j.DType;
-import hc4j.Tensor;
-import hc4j.engine.GpuBatch;
+import hc4j.*;
+import hc4j.linalg.Linalg;
+import java.lang.foreign.Arena;
 
-// Upload, compute, download. close() frees the VRAM.
-try (Tensor x = Tensor.fromArray(new float[] {0f, 1f, 2f, 3f}, 4)) {
-
-    // Convenience form: allocates the result.
-    try (Tensor y = x.sin()) {
-        float[] host = y.toFloatArray();
-    }
-
-    // Caller-allocated form: no allocation per op, and in-place is legal.
-    try (Tensor out = Tensor.empty(DType.f32, 4)) {
-        x.sin(out);          // out = sin(x)
-        out.exp(out);        // in place
-        x.add(out, out);     // out = x + out
-    }
-
-    // One kernel for the whole expression.
-    try (Tensor b = Tensor.fromArray(new float[] {1f, 1f, 1f, 1f}, 4);
-         Tensor r = x.lazy().sin().mul(2f).add(b).eval()) {
-        float[] host = r.toFloatArray();
-    }
-
-    // One submission for many small ops.
-    try (Tensor t = Tensor.empty(DType.f32, 4)) {
-        try (GpuBatch batch = GpuBatch.open()) {
-            x.sin(t);
-            t.cos(t);
-            t.sqrt(t);
-        } // ops are submitted here
-    }
+try (GpuScope scope = GpuScope.open(); Arena host = Arena.ofConfined()) {
+    var seg = host.allocateFrom(DType.f32.layout, new float[128 * 256]);
+    Tensor a = scope.track(Tensor.fromSegment(seg, DType.f32, 128, 256));
+    QuantizedTensor qW = scope.track(
+            QuantizedTensor.fromBytes(q4kBytes, QuantType.Q4_K, 512, 256));
+    Tensor y = scope.track(Linalg.matmulQuantized(a, qW));
 }
 ```
 
-A feed-forward layer, which is the shape most inference work takes:
+### Rust (`hc4rs`)
 
-```java
-// logits = softmax(gelu(x · W1 + b1) · W2 + b2), as one submission
-try (Tensor h = Tensor.empty(DType.f32, batch, hidden);
-     Tensor logits = Tensor.empty(DType.f32, batch, classes);
-     Tensor probs = Tensor.empty(DType.f32, batch, classes)) {
-
-    try (GpuBatch gpu = GpuBatch.open()) {
-        x.linear(w1, b1, h);     // GEMM + bias broadcast
-        h.gelu(h);               // in place
-        h.linear(w2, b2, logits);
-        logits.softmax(probs);   // stable, along the last axis
-    }
-
-    try (Tensor predicted = probs.argmaxRows();   // i32 class per row
-         Tensor loss = logits.crossEntropy(targets)) {
-        float batchLoss = loss.mean();
-    }
-}
+```bash
+cargo add hc4rs
 ```
 
-## Limitations
+```rust
+use hc4rs::{Collective, Linalg, Tensor};
 
-- **f32 only** outside arithmetic (which also does i32). No f16 compute yet, even where the adapter
-  reports `SHADER_F16`; the feature is probed and exposed, not used.
-- **Forward pass only.** There is no autograd and no optimizer: the NN ops compute activations,
-  normalisations and losses, not their gradients. This runs inference and evaluates a loss; it does
-  not train.
-- **No general broadcasting.** Binary ops and fusion require identical shapes; the one broadcast
-  that exists is a bias over rows (`addRowBias`, and so `linear`). Non-contiguous inputs work
-  through the strided path (a transposed view reads correctly), but the shapes must still match.
-- **Row-wise ops need a contiguous operand** that fits one storage binding (2 GiB on most
-  adapters), and no host-streaming fallback covers them — unlike the elementwise ops and matmul.
-- **Matmul is 2-D** (with the NumPy 1-D conventions: matrix·vector, vector·matrix, dot product).
-  No batched GEMM.
-- **Out-of-core matmul does not transpose.** When an operand is larger than the VRAM budget the
-  streamed and K-blocked paths reject stored-transposed operands; materialise them with
-  `transpose` first.
-- **Collectives are host-staged and synchronous.** wgpu exposes neither external-memory
-  export/import nor timeline semaphores, so there is no true peer-to-peer path and no way to
-  pipeline a staged hop: every hop goes GPU → host → GPU and blocks before the reduction consuming
-  it is recorded. Reaching `dma_buf` / `OPAQUE_WIN32` handles needs raw Vulkan through `wgpu-hal`.
-  Collective buffers are also separate from `Tensor` VRAM — data crosses through `write`/`read`,
-  with no zero-copy bridge yet.
-- **Single-device ops.** Everything outside `hc4j.collective` runs on one device; the engine itself
-  is not multi-GPU.
-- **Precision follows WGSL**, which guarantees only 2⁻¹¹ absolute error for `sin`/`cos` and
-  inherits `atan2`'s ~4096 ULP for the inverse trig functions. Tests are toleranced accordingly —
-  do not expect `StrictMath` agreement.
-
-## Repository layout
-
-```
-src/main/java/hc4j/          Tensor, FusedExpr, DType
-            hc4j/engine/     WgpuBackend (FFM downcalls), GpuBatch, stats records
-            hc4j/ops/        TrignoOps, ExponentialOps, ArithmeticOps, MatmulOps, NnOps, Layouts
-            hc4j/collective/ Collective, CollectiveBuffer, Link, Transport
-            hc4j/test/       Main demo and the four smoke suites
-src/main/rust/src/           lib.rs (engine, adapter selection, pipeline cache, C ABI)
-                             stream.rs (command batching), error.rs (panic guard, status codes)
-                             collective.rs (ranks, topology probe, ring AllReduce)
-                  memory/    manager, budget, lru, slab, spill, transfer
-                  ops/       elementwise, trigno, exponential, arithmetic, matmul, fusion,
-                             reduce, nn
-src/jmh/java/hc4j/bench/     JMH microbenchmarks
-docs/                        ARCHITECTURE.md, API.md, PERFORMANCE.md
+let a = Tensor::from_f32(&vec![1.0; 256 * 256], &[256, 256])?;
+let b = Tensor::from_f32(&vec![2.0; 256 * 256], &[256, 256])?;
+let c = Linalg::matmul(&a, &b)?;
+let col = Collective::open(2)?;
+println!("backend={} links={}", col.backend_name()?, col.links()?.len());
 ```
 
-Roughly 10 kLOC of Rust and 4.8 kLOC of Java.
+---
 
-## Verification
+## Architecture
 
-Every release is checked against CPU references on both Windows backends:
+```
+  +------------------------------------------------------------------------+
+  |                  Tier-1 Runtimes & Standalone Binaries                 |
+  |   Rust SDK & Engine: hc4rs   |  Native LLM & CLI: hc4x-llm / hc4x      |
+  |   Java 25 Flagship:  hc4j (pure java.base JPMS over Panama FFM)        |
+  +----------------------------------+-------------------------------------+
+                                     |
+  +----------------------------------v-------------------------------------+
+  |             Tier-2 Thin SDKs & Stable C99 ABI Boundary                 |
+  |   Python SDK: hc4py (ctypes) | Community C/C++/Go/TS/Kotlin/Scala SDKs |
+  |   native/ffi (hc4x-ffi -> hc4j.dll / libhc4j.so / libhc4j.dylib)       |
+  |   native/include/hc4x.h (116 panic-guarded functions, 13 structs)      |
+  +----------------------------------+-------------------------------------+
+                                     |
+  +----------------------------------v-------------------------------------+
+  |                   native/core (hc4rs Core Engine)                      |
+  |   Dual Execution Paths:                                                |
+  |   1. Bare-Metal Vulkan (`vulkan_fast/` + `collective/vulkan/` via ash) |
+  |      - Single-VkCommandBuffer LLM, static descriptor sets, push consts |
+  |      - SPIR-V 1.6 OpSDot (dp4a) Q8_1 x Q4_K/Q6_K/Q8_0/Q4_0 GEMV        |
+  |      - Pure-Rust VK_KHR_cooperative_matrix (16x16x16 FP16->FP32)       |
+  |        fused Q4_K & double-buffered F16 Tensor Core Prefill GEMM       |
+  |      - Raw Vulkan P2P (T1 dma_buf/WIN32 -> T1.5 HOST_DMA -> T2 Staged) |
+  |   2. Portable Engine (`engine/` + `kernels/` via wgpu 30 / naga 30)    |
+  |      - macOS Metal, DX12 & fallback GPUs; 3-Tier Memory (VRAM->RAM->Dsk)|
+  |      - FusedExpr DAG compiler, general tensor ops, Theorems 1-4 planner|
+  +------------------------------------------------------------------------+
+```
 
-| | |
-| --- | --- |
-| `cargo test --release` | 86 tests — adapter ranking, memory tiers, naga shader validation, GPU vs CPU |
-| `gradlew build` | 286 end-to-end GPU checks (trig 86, engine 96, neural-network 79, collective 25) |
-| `HC4J_BACKEND=vulkan gradlew smokeTests` | the same 286 checks on Vulkan |
-| `cargo clippy --all-targets -- -D warnings` | clean |
-| `gradlew javadoc` | clean (`-Xdoclint:all,-missing`) |
+---
 
-## License
+## Honest `v0.1.0` Scope & Limitations
 
-[Apache License 2.0](LICENSE).
+- **Forward-pass inference & collectives only:** No autograd / backward pass / training loops yet (planned for `v0.2+`).
+- **Single-host multi-device only:** Collectives span physical/loopback GPUs plus local host CPU on one machine; multi-node TCP/RDMA clustering is out of scope for `v0.1.0`.
+- **LLM runtime scope (`hc4x-llm`):** Supports dense Llama, Qwen2, Qwen3, Mistral, and Dense Gemma (2/3/4) in GGUF (`Q4_0`/`Q8_0`/`Q4_K`/`Q6_K`) and Safetensors (`F32`/`F16`/`BF16`). No MoE, vision encoders, LoRA, YaRN/NTK `rope_scaling`, or continuous batching in `hc4x serve` yet; `hc4x run --distributed` currently wires persistent Split-KV + TP MLP decode while prefill runs single-GPU.
+- **Prefill gap vs. NVIDIA `NV_coopmat2`:** Pure-Rust `VK_KHR_cooperative_matrix` brings `Qwen2.5-1.5B` Prefill to `0.93×` of `llama.cpp` Vulkan avg (`2,421.7` vs `2,612.8 tok/s`), while `Qwen3-4B` Prefill (`938.0 tok/s`) sits at `0.58×` of `llama.cpp`'s NVIDIA-specific `VK_NV_cooperative_matrix2` kernel (`1,619.7 tok/s`) because `NV_coopmat2` fuses register-to-tensor transforms differently on Turing+.
+- **Bare-metal multi-GPU `dma_buf` verification pending:** Tier 1 `HOST_SHARED_DMA` / `OPAQUE_WIN32` and sentinel integrity checks are battle-tested, whereas non-virtualized multi-GPU PCIe/NVLink `dma_buf` hardware benchmarking awaits bare-metal multi-GPU hardware.
+
+---
+
+## Documentation & Community
+
+- **[Full Documentation Hub](docs/README.md)** — Guides, Internals, API References, and Contributing Guides
+- **[Hardware Leaderboard](HARDWARE.md)** — Verified hardware results & submission steps
+- **[Changelog](CHANGELOG.md)** & **[Contributing Guide](CONTRIBUTING.md)**
+- Licensed under the [Apache License 2.0](LICENSE).

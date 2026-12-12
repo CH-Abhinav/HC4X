@@ -2,10 +2,10 @@
 
 use std::io::{self, BufRead, Write};
 
-use hc4rs::{Collective, HostCpuProfile};
+use hc4rs::{Collective, DType, HostCpuProfile};
 use hc4x_llm::{
-    ChatMessage, ChatRole, ChatTemplate, GenerationConfig, GenerationStats, Model, ModelArch, SamplerConfig,
-    Tokenizer,
+    ChatMessage, ChatRole, ChatTemplate, GenerationConfig, GenerationStats, LlmBackend, ModelArch,
+    SamplerConfig, Tokenizer, UnifiedLlmRunner,
 };
 
 use crate::args::{ChatTemplateArg, RunArgs};
@@ -46,7 +46,7 @@ pub fn build_prompt_tokens(
 
 pub fn resolve_distributed_ranks(arg: Option<u32>) -> Option<u32> {
     match arg {
-        None => None,
+        None | Some(1) => None,
         Some(0) => {
             let detected = Collective::open(1)
                 .and_then(|c| c.device_profiles())
@@ -54,40 +54,69 @@ pub fn resolve_distributed_ranks(arg: Option<u32>) -> Option<u32> {
                 .unwrap_or(1);
             Some(detected.max(2))
         }
-        Some(n) => Some(n.max(1)),
+        Some(n) => Some(n),
     }
 }
 
 fn print_stats_stderr(stats: &GenerationStats, distributed: bool) {
     let vram_mib = stats.live_vram_bytes / (1024 * 1024);
+    let kv_tag = match stats.kv_dtype {
+        DType::F16 => "f16",
+        DType::F32 => "f32",
+        DType::I32 => "i32",
+    };
     eprintln!(
-        "\n[hc4x] prefill: {:.1} tok/s ({} toks, {:.0} ms) | decode: {:.1} tok/s ({} toks, {:.0} ms) | vram: {} MiB",
+        "\n[hc4x] prefill: {:.1} tok/s ({} toks, {:.0} ms) | decode: {:.1} tok/s ({} toks, {:.0} ms) | vram: {} MiB | kv: {} | backend: {}",
         stats.prefill_tok_per_sec,
         stats.prompt_tokens,
         stats.prefill_ms,
         stats.decode_tok_per_sec,
         stats.generated_tokens,
         stats.decode_ms,
-        vram_mib
+        vram_mib,
+        kv_tag,
+        stats.backend_name
     );
-    if distributed && !stats.morph_trace.is_empty() {
-        eprintln!("[hc4x] auto-morph: {}", stats.morph_trace.join(" -> "));
+    if let Some(ref prof) = stats.profile_summary {
+        eprintln!("[hc4x] profile: {prof}");
+    }
+    if distributed {
+        if !stats.morph_trace.is_empty() {
+            eprintln!("[hc4x] auto-morph: {}", stats.morph_trace.join(" -> "));
+        }
+        eprintln!(
+            "[hc4x] distributed: tp_ranks={:?} tp_allreduces={} split_kv_workers={} split_kv_uploaded={} B",
+            stats.tp_mlp_ranks,
+            stats.tp_allreduce_count,
+            stats.split_kv_workers,
+            stats.split_kv_uploaded_bytes
+        );
     }
 }
 
 pub fn execute_run(args: &RunArgs) -> Result<(), String> {
     let resolved_path = hf::resolve_model_target(&args.model)?;
-    let model = Model::load_with_dtype(&resolved_path, args.dtype)
+    let dist_ranks = resolve_distributed_ranks(args.distributed);
+    let requested_backend = args.backend.unwrap_or_else(LlmBackend::from_env);
+    let (mut runner, tokenizer, detected_template, adapter_name, backend_label) =
+        UnifiedLlmRunner::load_with_dtype(
+            &resolved_path,
+            args.dtype,
+            args.max_seq_len,
+            args.kv_dtype,
+            requested_backend,
+            dist_ranks,
+        )
         .map_err(|e| format!("failed to load model {}: {e:?}", resolved_path.display()))?;
 
-    let arch = model.config.arch;
-    let bos_fallback = model.config.bos_token_id.or(model.tokenizer.bos_token_id).unwrap_or(1);
-    let (mut runner, tokenizer, detected_template) = model
-        .into_runner(args.max_seq_len)
-        .map_err(|e| format!("failed to initialize LlmRunner: {e:?}"))?;
-
+    let arch = runner.config().arch;
+    let bos_fallback = runner.config().bos_token_id.or(tokenizer.bos_token_id).unwrap_or(1);
+    let stop_token_ids = runner.config().eos_token_ids.clone();
     let template = select_chat_template(arch, detected_template, args.chat_template);
-    let dist_ranks = resolve_distributed_ranks(args.distributed);
+    if !args.no_stats {
+        eprintln!("[hc4x] loaded on {backend_label} ({adapter_name})");
+    }
+
     let host_cpu = if dist_ranks.is_some() {
         HostCpuProfile {
             ram_bytes: 16 * 1024 * 1024 * 1024,
@@ -108,14 +137,15 @@ pub fn execute_run(args: &RunArgs) -> Result<(), String> {
             repeat_penalty: args.repeat_penalty,
             seed: args.seed,
         },
-        stop_token_ids: runner.config().eos_token_ids.clone(),
+        stop_token_ids,
         enable_auto_morph: true,
         distributed_ranks: dist_ranks,
         host_cpu,
+        profile: args.profile,
     };
 
     if args.warmup {
-        let _ = runner.forward_token(bos_fallback, 0);
+        let _ = runner.warmup(bos_fallback);
         runner.reset_kv_cache();
     }
 

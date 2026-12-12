@@ -1,6 +1,7 @@
 //! Zero-dependency CLI argument parser for `hc4x`.
 
 use hc4rs::DType;
+use hc4x_llm::LlmBackend;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ChatTemplateArg {
@@ -34,6 +35,7 @@ pub struct RunArgs {
     pub max_tokens: usize,
     pub max_seq_len: usize,
     pub dtype: DType,
+    pub kv_dtype: DType,
     pub temperature: f32,
     pub top_k: usize,
     pub top_p: f32,
@@ -45,6 +47,8 @@ pub struct RunArgs {
     pub cpu_ram_bw: f64,
     pub warmup: bool,
     pub no_stats: bool,
+    pub profile: bool,
+    pub backend: Option<LlmBackend>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -55,8 +59,10 @@ pub struct ServeArgs {
     pub model_name: Option<String>,
     pub max_seq_len: usize,
     pub dtype: DType,
+    pub kv_dtype: DType,
     pub chat_template: ChatTemplateArg,
     pub distributed: Option<u32>,
+    pub backend: Option<LlmBackend>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -94,6 +100,8 @@ COMMANDS:
 OPTIONS:
   -h, --help        Print help information
   -V, --version     Print version information
+  --backend <kind>  Execution backend for run/serve: auto (default), vulkan-fast, wgpu
+  --profile         Print per-stage GPU timestamp breakdown (vulkan-fast)
 
 EXAMPLES:
   hc4x info
@@ -173,6 +181,7 @@ fn parse_run(args: &[&str]) -> Result<RunArgs, String> {
         max_tokens: 256,
         max_seq_len: 2048,
         dtype: DType::F16,
+        kv_dtype: DType::F16,
         temperature: 0.0,
         top_k: 40,
         top_p: 0.95,
@@ -184,6 +193,8 @@ fn parse_run(args: &[&str]) -> Result<RunArgs, String> {
         cpu_ram_bw: 50.0,
         warmup: false,
         no_stats: false,
+        profile: false,
+        backend: None,
     };
 
     let mut i = 0usize;
@@ -203,6 +214,10 @@ fn parse_run(args: &[&str]) -> Result<RunArgs, String> {
             "--dtype" => {
                 let v = take_value(args, &mut i, a)?;
                 out.dtype = parse_dtype(v)?;
+            }
+            "--kv-dtype" => {
+                let v = take_value(args, &mut i, a)?;
+                out.kv_dtype = parse_dtype(v)?;
             }
             "--temp" | "--temperature" => {
                 let v = take_value(args, &mut i, a)?;
@@ -240,6 +255,11 @@ fn parse_run(args: &[&str]) -> Result<RunArgs, String> {
             }
             "--warmup" => out.warmup = true,
             "--no-stats" => out.no_stats = true,
+            "--profile" => out.profile = true,
+            "--backend" => {
+                let v = take_value(args, &mut i, a)?;
+                out.backend = Some(LlmBackend::parse(v)?);
+            }
             _ if a.starts_with('-') => return Err(format!("unknown flag for `run`: {a}")),
             _ => {
                 if model.is_some() {
@@ -264,8 +284,10 @@ fn parse_serve(args: &[&str]) -> Result<ServeArgs, String> {
         model_name: None,
         max_seq_len: 2048,
         dtype: DType::F16,
+        kv_dtype: DType::F16,
         chat_template: ChatTemplateArg::Auto,
         distributed: None,
+        backend: None,
     };
 
     let mut i = 0usize;
@@ -286,11 +308,19 @@ fn parse_serve(args: &[&str]) -> Result<ServeArgs, String> {
                 let v = take_value(args, &mut i, a)?;
                 out.dtype = parse_dtype(v)?;
             }
+            "--kv-dtype" => {
+                let v = take_value(args, &mut i, a)?;
+                out.kv_dtype = parse_dtype(v)?;
+            }
             "--chat-template" => {
                 let v = take_value(args, &mut i, a)?;
                 out.chat_template = ChatTemplateArg::parse(v)?;
             }
             "--distributed" => out.distributed = Some(parse_distributed_opt(args, &mut i)),
+            "--backend" => {
+                let v = take_value(args, &mut i, a)?;
+                out.backend = Some(LlmBackend::parse(v)?);
+            }
             _ if a.starts_with('-') => return Err(format!("unknown flag for `serve`: {a}")),
             _ => {
                 if model.is_some() {
@@ -368,19 +398,21 @@ mod tests {
         assert_eq!(r.distributed, Some(0));
         assert!(r.warmup);
 
-        let r2 = match parse_args(&["run", "m.gguf", "--distributed", "2", "--raw"]).unwrap() {
+        let r2 = match parse_args(&["run", "m.gguf", "--distributed", "2", "--raw", "--kv-dtype", "f32"]).unwrap() {
             CliAction::Run(r) => r,
             other => panic!("unexpected: {other:?}"),
         };
         assert_eq!(r2.distributed, Some(2));
         assert_eq!(r2.chat_template, ChatTemplateArg::Raw);
+        assert_eq!(r2.kv_dtype, DType::F32);
 
-        let s = match parse_args(&["serve", "./dir", "--host", "0.0.0.0", "--port", "9090"]).unwrap() {
+        let s = match parse_args(&["serve", "./dir", "--host", "0.0.0.0", "--port", "9090", "--kv-dtype", "f16"]).unwrap() {
             CliAction::Serve(s) => s,
             other => panic!("unexpected: {other:?}"),
         };
         assert_eq!(s.host, "0.0.0.0");
         assert_eq!(s.port, 9090);
+        assert_eq!(s.kv_dtype, DType::F16);
 
         let b = match parse_args(&["bench", "--quick", "--json", "--ranks", "2", "--include-cpu"]).unwrap() {
             CliAction::Bench(b) => b,

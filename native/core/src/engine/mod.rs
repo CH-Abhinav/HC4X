@@ -20,6 +20,35 @@ use stream::CommandStream;
 /// instead of a frozen JVM thread.
 pub const GPU_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Subgroup shader strategy selected from hardware subgroup limits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubgroupVariant {
+    /// Fixed warp/wave width equal to row lane count (`32` on NVIDIA/Apple/RDNA-w32, `64` on AMD wave64):
+    /// one `subgroupAdd` per row with zero shared memory and zero barriers.
+    FixedWave(u32),
+    /// Flexible / variable subgroup (`8..=64` or `< row_lanes`, e.g., Intel Arc `8..32`):
+    /// uses `@builtin(subgroup_size)` + `@builtin(subgroup_invocation_id)` with one shared-memory combine step.
+    HybridWave(u32),
+}
+
+impl SubgroupVariant {
+    pub const fn lanes_per_row(self) -> u32 {
+        match self {
+            Self::FixedWave(l) | Self::HybridWave(l) => l,
+        }
+    }
+
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::FixedWave(32) => "sg32",
+            Self::FixedWave(64) => "sg64",
+            Self::FixedWave(_) => "sg",
+            Self::HybridWave(64) => "sgh64",
+            Self::HybridWave(_) => "sgh32",
+        }
+    }
+}
+
 /// Optional device capabilities, probed at init and requested if present.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct EngineFeatures {
@@ -31,6 +60,42 @@ pub struct EngineFeatures {
     pub subgroup_max_size: u32,
 }
 
+impl EngineFeatures {
+    /// Returns `Some(s)` when subgroups have a uniform fixed power-of-two width in `{8, 16, 32, 64}`.
+    pub fn supports_fixed_subgroup(&self) -> Option<u32> {
+        if self.subgroups
+            && self.subgroup_min_size == self.subgroup_max_size
+            && matches!(self.subgroup_min_size, 8 | 16 | 32 | 64)
+        {
+            Some(self.subgroup_min_size)
+        } else {
+            None
+        }
+    }
+
+    /// Returns `true` when subgroups are enabled with sizes inside the portable `4..=64` range
+    /// (covering NVIDIA 32, AMD 32/64, Apple 32, and variable-subgroup Intel 8..32 GPUs).
+    pub fn supports_general_subgroups(&self) -> bool {
+        self.subgroups && self.subgroup_min_size >= 4 && self.subgroup_max_size <= 64
+    }
+
+    /// Selects the optimal wave-size-agnostic GEMV subgroup strategy for this adapter.
+    pub fn gemv_subgroup_variant(&self) -> Option<SubgroupVariant> {
+        if !self.supports_general_subgroups() {
+            return None;
+        }
+        if let Some(fixed) = self.supports_fixed_subgroup() {
+            match fixed {
+                32 | 64 => Some(SubgroupVariant::FixedWave(fixed)),
+                _ => Some(SubgroupVariant::HybridWave(32)),
+            }
+        } else {
+            let lanes = if self.subgroup_max_size > 32 { 64 } else { 32 };
+            Some(SubgroupVariant::HybridWave(lanes))
+        }
+    }
+}
+
 pub struct GpuEngine {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
@@ -38,6 +103,7 @@ pub struct GpuEngine {
     pub adapter_info: wgpu::AdapterInfo,
     pub features: EngineFeatures,
     pub pipelines: Mutex<HashMap<String, wgpu::ComputePipeline>>,
+    pub quant_f16_scratch: Mutex<Option<wgpu::Buffer>>,
     pub stream: CommandStream,
 }
 
@@ -133,6 +199,7 @@ async fn init_engine() -> Result<GpuEngine, String> {
         adapter_info: info,
         features,
         pipelines: Mutex::new(HashMap::new()),
+        quant_f16_scratch: Mutex::new(None),
     })
 }
 
@@ -180,6 +247,32 @@ impl GpuEngine {
 
         let mut cache = lock_or_recover(&self.pipelines);
         Ok(cache.entry(key).or_insert(pipeline).clone())
+    }
+
+    /// Returns a reusable storage buffer of at least `min_bytes`, growing it lazily
+    /// without per-layer driver allocations during quantized prefill.
+    pub fn acquire_quant_f16_scratch(&self, min_bytes: u64) -> Hc4jResult<wgpu::Buffer> {
+        let req = ((min_bytes.max(4) + 3) & !3).max(4);
+        if req > self.limits.max_storage_buffer_binding_size || req > self.limits.max_buffer_size {
+            return Err(Hc4jError::Unsupported("quant f16 scratch exceeds device buffer limits"));
+        }
+        let mut guard = lock_or_recover(&self.quant_f16_scratch);
+        if let Some(ref buf) = *guard
+            && buf.size() >= req
+        {
+            return Ok(buf.clone());
+        }
+        let target = req.min(self.limits.max_storage_buffer_binding_size);
+        let trap = ErrorTrap::push(&self.device);
+        let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("HC4J Quant F16 Scratch"),
+            size: target,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        trap.finish().map_err(|_| Hc4jError::OutOfMemory)?;
+        *guard = Some(buf.clone());
+        Ok(buf)
     }
 
     /// Blocks until `submission` has finished on the GPU and its map

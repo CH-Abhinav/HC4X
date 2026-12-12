@@ -20,6 +20,7 @@ vulkan-p2p = []
 [dependencies]
 pollster = "1.0.0"
 bytemuck = "1.25.2"
+naga = { version = "30.0.0", default-features = false, features = ["wgsl-in", "spv-out"] }
 
 [dependencies.wgpu]
 version = "30.0.0"

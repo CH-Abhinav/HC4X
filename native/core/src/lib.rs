@@ -10,6 +10,17 @@ pub mod engine;
 pub mod io;
 pub mod kernels;
 pub mod memory;
+#[cfg(all(feature = "vulkan-p2p", any(target_os = "windows", target_os = "linux")))]
+pub mod vulkan_fast;
+#[cfg(not(all(feature = "vulkan-p2p", any(target_os = "windows", target_os = "linux"))))]
+pub mod vulkan_fast {
+    //! Stub module on platforms without `vulkan-p2p` (e.g. macOS Metal).
+
+    /// Returns `true` if the bare-metal `ash` Vulkan direct-compute backend is available.
+    pub fn is_available() -> bool {
+        false
+    }
+}
 
 use std::sync::Arc;
 
@@ -18,7 +29,7 @@ pub use collective::backend::{
 };
 pub use collective::cpu_kernels::{
     CPU_ACT_GELU, CPU_ACT_NONE, CPU_ACT_RELU, CPU_ACT_SILU, cpu_gemm_f32, cpu_gemm_f32_f16,
-    cpu_mlp_slice_f32, cpu_split_kv_attn_f32,
+    cpu_mlp_slice_f32, cpu_split_kv_attn_f32, cpu_split_kv_attn_strided_f32,
 };
 pub use collective::distributed::merge_split_kv_f32;
 pub use collective::planner::{
@@ -513,6 +524,20 @@ impl Tensor {
         self.to_i32_vec()
     }
 
+    /// Downloads raw packed bytes of a contiguous zero-offset tensor (`F32`, `I32`, or `F16`).
+    pub fn raw_bytes(&self) -> Hc4jResult<Vec<u8>> {
+        if !self.is_contiguous() || self.offset != 0 {
+            return self.contiguous()?.raw_bytes();
+        }
+        let nbytes = self
+            .numel
+            .checked_mul(self.dtype.byte_size())
+            .ok_or(Hc4jError::InvalidParam("tensor raw byte count overflows"))?;
+        let mut out = vec![0u8; nbytes];
+        memory::download_bytes(self.id(), &mut out)?;
+        Ok(out)
+    }
+
     /// Converts an `F32` tensor to packed `F16` storage (`u32` pairs).
     pub fn to_f16(&self) -> Hc4jResult<Tensor> {
         if self.dtype != DType::F32 {
@@ -746,6 +771,15 @@ impl QuantizedTensor {
     /// Queries the current residency tier (`0 = VRAM`, `1 = Host RAM`, `2 = Disk`).
     pub fn residency(&self) -> Hc4jResult<i32> {
         memory::residency(self.id())
+    }
+
+    /// Downloads raw packed GGML quantized bytes.
+    pub fn raw_bytes(&self) -> Hc4jResult<Vec<u8>> {
+        let len = usize::try_from(self.byte_size)
+            .map_err(|_| Hc4jError::InvalidParam("quantized byte size exceeds usize"))?;
+        let mut out = vec![0u8; len];
+        memory::download_bytes(self.id(), &mut out)?;
+        Ok(out)
     }
 }
 
@@ -1082,6 +1116,101 @@ impl Nn {
         x.tanh()
     }
 
+    /// Fused SwiGLU / GeGLU gating: `out[i] = silu_or_gelu(gate[i]) * up[i]`.
+    pub fn gated_act_mul(gate: &Tensor, up: &Tensor, use_geglu: bool) -> Hc4jResult<Tensor> {
+        if gate.dtype != DType::F32 || up.dtype != DType::F32 {
+            return Err(Hc4jError::InvalidParam("gated_act_mul requires F32 tensors"));
+        }
+        if gate.shape != up.shape {
+            return Err(Hc4jError::InvalidParam("gated_act_mul gate and up shapes must match"));
+        }
+        let eg = gate.contiguous()?;
+        let eu = up.contiguous()?;
+        let out = Tensor::uninit(&eg.shape, DType::F32)?;
+        kernels::nn::run_gated_act_mul_f32(eg.id(), eu.id(), out.id(), eg.numel, use_geglu)?;
+        Ok(out)
+    }
+
+    /// Fused split-input SwiGLU / GeGLU over `[rows, 2 * inter_dim]` concatenated `[gate; up]`.
+    pub fn gated_act_mul_split(gate_up: &Tensor, use_geglu: bool) -> Hc4jResult<Tensor> {
+        let eg = gate_up.contiguous()?;
+        let (rows, double_inter) = Self::rows_cols(&eg)?;
+        if !double_inter.is_multiple_of(2) {
+            return Err(Hc4jError::InvalidParam(
+                "gated_act_mul_split last dimension must be even (2 * inter_dim)",
+            ));
+        }
+        let inter_dim = double_inter / 2;
+        let mut out_shape = eg.shape.clone();
+        if let Some(last) = out_shape.last_mut() {
+            *last = inter_dim as usize;
+        }
+        let out = Tensor::uninit(&out_shape, DType::F32)?;
+        kernels::nn::run_gated_act_mul_split_f32(eg.id(), out.id(), rows, inter_dim, use_geglu)?;
+        Ok(out)
+    }
+
+    /// Splits concatenated `[rows, q_dim + 2 * kv_dim]` into `(Q [rows, q_dim], K [rows, kv_dim], V [rows, kv_dim])`.
+    pub fn split_qkv(qkv: &Tensor, q_dim: usize, kv_dim: usize) -> Hc4jResult<(Tensor, Tensor, Tensor)> {
+        let eq = qkv.contiguous()?;
+        let (rows, cols) = Self::rows_cols(&eq)?;
+        let expected = q_dim
+            .checked_add(kv_dim.checked_mul(2).ok_or(Hc4jError::InvalidParam("kv_dim overflows"))?)
+            .ok_or(Hc4jError::InvalidParam("q_dim + 2*kv_dim overflows"))?;
+        if cols as usize != expected || q_dim == 0 || kv_dim == 0 {
+            return Err(Hc4jError::InvalidParam(
+                "split_qkv cols must equal q_dim + 2 * kv_dim",
+            ));
+        }
+        let rows_u = rows as usize;
+        let q = Tensor::uninit(&[rows_u, q_dim], DType::F32)?;
+        let k = Tensor::uninit(&[rows_u, kv_dim], DType::F32)?;
+        let v = Tensor::uninit(&[rows_u, kv_dim], DType::F32)?;
+        let q_u32 = u32::try_from(q_dim).map_err(|_| Hc4jError::InvalidParam("q_dim exceeds u32"))?;
+        let kv_u32 = u32::try_from(kv_dim).map_err(|_| Hc4jError::InvalidParam("kv_dim exceeds u32"))?;
+        kernels::nn::run_split_qkv_f32(eq.id(), q.id(), k.id(), v.id(), rows, q_u32, kv_u32)?;
+        Ok((q, k, v))
+    }
+
+    /// Fused Residual Add + RMSNorm: updates `x = x + residual` in-place and returns
+    /// `rms_norm(x_updated, gamma, eps)`. Requires `x` to be contiguous with `offset == 0`.
+    pub fn residual_rms_norm(
+        x: &Tensor,
+        residual: &Tensor,
+        gamma: Option<&Tensor>,
+        eps: f32,
+    ) -> Hc4jResult<Tensor> {
+        if x.dtype != DType::F32 || !x.is_contiguous() || x.offset != 0 {
+            return Err(Hc4jError::InvalidParam(
+                "residual_rms_norm x must be contiguous zero-offset F32",
+            ));
+        }
+        let er = residual.contiguous()?;
+        if x.shape != er.shape {
+            return Err(Hc4jError::InvalidParam(
+                "residual_rms_norm x and residual shapes must match",
+            ));
+        }
+        let (rows, cols) = Self::rows_cols(x)?;
+        if let Some(g) = gamma
+            && (g.dtype != DType::F32 || g.numel != cols as usize)
+        {
+            return Err(Hc4jError::InvalidParam("gamma must be F32 with length == cols"));
+        }
+        let out = Tensor::uninit(&x.shape, DType::F32)?;
+        let g_id = gamma.map_or(0, Tensor::id);
+        kernels::nn::run_residual_rms_norm_f32(
+            x.id(),
+            er.id(),
+            g_id,
+            out.id(),
+            rows,
+            cols,
+            eps.to_bits(),
+        )?;
+        Ok(out)
+    }
+
     /// Token embedding lookup (`table` may be `F32` or packed `F16`, `indices` is `I32`).
     pub fn embedding(table: &Tensor, indices: &Tensor) -> Hc4jResult<Tensor> {
         if table.shape.len() != 2 || indices.dtype != DType::I32 {
@@ -1227,6 +1356,59 @@ impl Nn {
         )
     }
 
+    /// Appends `F32` `[seq_len, num_kv_heads, head_dim]` into a packed `DType::F16`
+    /// VRAM KV cache `[num_kv_heads, max_seq_len, head_dim]`.
+    pub fn kv_cache_append_f16(cache: &Tensor, new_values: &Tensor, pos_offset: u32) -> Hc4jResult<()> {
+        if cache.dtype != DType::F16 || new_values.dtype != DType::F32 {
+            return Err(Hc4jError::InvalidParam(
+                "kv_cache_append_f16 expects F16 cache and F32 new_values",
+            ));
+        }
+        if !cache.is_contiguous() || cache.offset != 0 {
+            return Err(Hc4jError::InvalidParam("kv_cache_append_f16 cache must be contiguous zero-offset"));
+        }
+        let en = new_values.contiguous()?;
+        if cache.shape.len() != 3 || en.shape.len() != 3 {
+            return Err(Hc4jError::InvalidParam("kv_cache_append_f16 expects 3-D cache and new_values"));
+        }
+        if en.shape[1] != cache.shape[0] || en.shape[2] != cache.shape[2] {
+            return Err(Hc4jError::InvalidParam("kv_cache_append_f16 shape mismatch"));
+        }
+        kernels::nn::run_kv_cache_append_f16(
+            en.id(),
+            cache.id(),
+            u32::try_from(cache.shape[0]).map_err(|_| Hc4jError::InvalidParam("kv_heads exceeds u32"))?,
+            u32::try_from(cache.shape[1]).map_err(|_| Hc4jError::InvalidParam("max_seq_len exceeds u32"))?,
+            u32::try_from(cache.shape[2]).map_err(|_| Hc4jError::InvalidParam("head_dim exceeds u32"))?,
+            u32::try_from(en.shape[0]).map_err(|_| Hc4jError::InvalidParam("seq_len exceeds u32"))?,
+            pos_offset,
+        )
+    }
+
+    /// Unpacks `[0..num_kv_heads, start_pos..start_pos + len, 0..head_dim]` from a packed
+    /// `DType::F16` KV cache into a contiguous `DType::F32` `[num_kv_heads, len, head_dim]` tensor.
+    pub fn kv_cache_unpack_f16(cache: &Tensor, start_pos: u32, len: u32) -> Hc4jResult<Tensor> {
+        if cache.dtype != DType::F16 || !cache.is_contiguous() || cache.offset != 0 || cache.shape.len() != 3 {
+            return Err(Hc4jError::InvalidParam(
+                "kv_cache_unpack_f16 expects a contiguous zero-offset 3-D F16 cache",
+            ));
+        }
+        let num_kv_heads = u32::try_from(cache.shape[0]).map_err(|_| Hc4jError::InvalidParam("kv_heads exceeds u32"))?;
+        let max_seq_len = u32::try_from(cache.shape[1]).map_err(|_| Hc4jError::InvalidParam("max_seq_len exceeds u32"))?;
+        let head_dim = u32::try_from(cache.shape[2]).map_err(|_| Hc4jError::InvalidParam("head_dim exceeds u32"))?;
+        let out = Tensor::uninit(&[cache.shape[0], len as usize, cache.shape[2]], DType::F32)?;
+        kernels::nn::run_kv_cache_unpack_f16(
+            cache.id(),
+            out.id(),
+            num_kv_heads,
+            max_seq_len,
+            head_dim,
+            start_pos,
+            len,
+        )?;
+        Ok(out)
+    }
+
     /// Fused single-token GQA/MHA decode attention reading directly from VRAM KV caches.
     pub fn fused_gqa_decode_attn(
         q: &Tensor,
@@ -1269,6 +1451,118 @@ impl Nn {
             total_len,
             u32::try_from(head_dim).map_err(|_| Hc4jError::InvalidParam("head_dim exceeds u32"))?,
             scale.to_bits(),
+        )?;
+        Ok(out)
+    }
+
+    /// Fused single-token GQA/MHA decode attention reading packed `DType::F16` VRAM KV caches.
+    pub fn fused_gqa_decode_attn_f16_kv(
+        q: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        total_len: u32,
+        scale: f32,
+    ) -> Hc4jResult<Tensor> {
+        if q.dtype != DType::F32 || k_cache.dtype != DType::F16 || v_cache.dtype != DType::F16 {
+            return Err(Hc4jError::InvalidParam(
+                "fused_gqa_decode_attn_f16_kv expects F32 q and F16 KV caches",
+            ));
+        }
+        if !k_cache.is_contiguous() || k_cache.offset != 0 || !v_cache.is_contiguous() || v_cache.offset != 0 {
+            return Err(Hc4jError::InvalidParam("KV caches must be contiguous zero-offset"));
+        }
+        if k_cache.shape.len() != 3 || k_cache.shape != v_cache.shape {
+            return Err(Hc4jError::InvalidParam("KV caches must have matching 3-D shapes"));
+        }
+        let eq = q.contiguous()?;
+        let (num_heads, head_dim, out_shape) = match *eq.shape.as_slice() {
+            [1, h, d] => (h, d, vec![1, h * d]),
+            [h, d] => (h, d, vec![h, d]),
+            _ => {
+                return Err(Hc4jError::InvalidParam(
+                    "fused_gqa_decode_attn_f16_kv q must be [1, num_heads, head_dim] or [num_heads, head_dim]",
+                ));
+            }
+        };
+        if head_dim != k_cache.shape[2] {
+            return Err(Hc4jError::InvalidParam("fused_gqa_decode_attn_f16_kv head_dim mismatch"));
+        }
+        let out = Tensor::uninit(&out_shape, DType::F32)?;
+        kernels::nn::run_gqa_decode_attn_f16_kv(
+            eq.id(),
+            k_cache.id(),
+            v_cache.id(),
+            out.id(),
+            u32::try_from(num_heads).map_err(|_| Hc4jError::InvalidParam("num_heads exceeds u32"))?,
+            u32::try_from(k_cache.shape[0]).map_err(|_| Hc4jError::InvalidParam("kv_heads exceeds u32"))?,
+            u32::try_from(k_cache.shape[1]).map_err(|_| Hc4jError::InvalidParam("max_seq_len exceeds u32"))?,
+            total_len,
+            u32::try_from(head_dim).map_err(|_| Hc4jError::InvalidParam("head_dim exceeds u32"))?,
+            scale.to_bits(),
+        )?;
+        Ok(out)
+    }
+
+    /// Fused FlashAttention Prefill (or sliding-window / softcap attention) reading
+    /// directly from `F32` or packed `F16` VRAM KV caches `[num_kv_heads, max_seq_len, head_dim]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn flash_prefill_attn(
+        q: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        total_len: u32,
+        pos_offset: u32,
+        scale: f32,
+        sliding_window: u32,
+        softcap: f32,
+    ) -> Hc4jResult<Tensor> {
+        if q.dtype != DType::F32 {
+            return Err(Hc4jError::InvalidParam("flash_prefill_attn requires F32 q"));
+        }
+        let kv_is_f16 = match (k_cache.dtype, v_cache.dtype) {
+            (DType::F32, DType::F32) => false,
+            (DType::F16, DType::F16) => true,
+            _ => {
+                return Err(Hc4jError::InvalidParam(
+                    "flash_prefill_attn KV caches must both be F32 or both be F16",
+                ));
+            }
+        };
+        if !k_cache.is_contiguous() || k_cache.offset != 0 || !v_cache.is_contiguous() || v_cache.offset != 0 {
+            return Err(Hc4jError::InvalidParam("KV caches must be contiguous zero-offset"));
+        }
+        if k_cache.shape.len() != 3 || k_cache.shape != v_cache.shape {
+            return Err(Hc4jError::InvalidParam("KV caches must have matching 3-D shapes"));
+        }
+        let eq = q.contiguous()?;
+        let (seq_len, num_heads, head_dim) = match *eq.shape.as_slice() {
+            [s, h, d] => (s, h, d),
+            _ => {
+                return Err(Hc4jError::InvalidParam(
+                    "flash_prefill_attn q must have shape [seq_len, num_heads, head_dim]",
+                ));
+            }
+        };
+        if head_dim != k_cache.shape[2] {
+            return Err(Hc4jError::InvalidParam("flash_prefill_attn head_dim mismatch"));
+        }
+        let out = Tensor::uninit(&[seq_len, num_heads * head_dim], DType::F32)?;
+        kernels::nn::run_flash_prefill_attn(
+            eq.id(),
+            k_cache.id(),
+            v_cache.id(),
+            out.id(),
+            u32::try_from(seq_len).map_err(|_| Hc4jError::InvalidParam("seq_len exceeds u32"))?,
+            total_len,
+            pos_offset,
+            u32::try_from(k_cache.shape[1]).map_err(|_| Hc4jError::InvalidParam("max_seq_len exceeds u32"))?,
+            u32::try_from(num_heads).map_err(|_| Hc4jError::InvalidParam("num_heads exceeds u32"))?,
+            u32::try_from(k_cache.shape[0]).map_err(|_| Hc4jError::InvalidParam("kv_heads exceeds u32"))?,
+            u32::try_from(head_dim).map_err(|_| Hc4jError::InvalidParam("head_dim exceeds u32"))?,
+            scale,
+            sliding_window,
+            softcap,
+            kv_is_f16,
         )?;
         Ok(out)
     }
@@ -1360,12 +1654,20 @@ impl Collective {
         collective::with_backend(self.handle, |b| b.alloc(rank as usize, elements))
     }
 
+    pub fn alloc_bytes(&self, rank: u32, byte_len: u64) -> Hc4jResult<u64> {
+        collective::with_backend(self.handle, |b| b.alloc_bytes(rank as usize, byte_len))
+    }
+
     pub fn free(&self, buffer_id: u64) -> Hc4jResult<()> {
         collective::with_backend(self.handle, |b| b.free(buffer_id))
     }
 
     pub fn write(&self, buffer_id: u64, data: &[f32]) -> Hc4jResult<()> {
         collective::with_backend(self.handle, |b| b.write(buffer_id, data))
+    }
+
+    pub fn write_bytes(&self, buffer_id: u64, data: &[u8]) -> Hc4jResult<()> {
+        collective::with_backend(self.handle, |b| b.write_bytes(buffer_id, data))
     }
 
     pub fn read(&self, buffer_id: u64, out: &mut [f32]) -> Hc4jResult<()> {
@@ -1441,6 +1743,97 @@ impl Collective {
         collective::merge_split_kv_f32(num_heads, head_dim, partials_o, partials_stats, out)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn split_kv_attn_strided(
+        &self,
+        rank: u32,
+        buf_q: u64,
+        buf_k: u64,
+        buf_v: u64,
+        buf_out_o: u64,
+        buf_out_stats: u64,
+        num_heads: u32,
+        num_kv_heads: u32,
+        head_dim: u32,
+        local_tokens: u32,
+        cache_stride_tokens: u32,
+        scale: f32,
+    ) -> Hc4jResult<()> {
+        collective::with_backend(self.handle, |b| {
+            b.split_kv_attn_strided(
+                rank as usize,
+                buf_q,
+                buf_k,
+                buf_v,
+                buf_out_o,
+                buf_out_stats,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                local_tokens,
+                cache_stride_tokens,
+                scale,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_append_f32(
+        &self,
+        rank: u32,
+        buf_src: u64,
+        buf_cache: u64,
+        num_kv_heads: u32,
+        max_shard_tokens: u32,
+        head_dim: u32,
+        seq_len: u32,
+        pos_offset: u32,
+    ) -> Hc4jResult<()> {
+        collective::with_backend(self.handle, |b| {
+            b.kv_append_f32(
+                rank as usize,
+                buf_src,
+                buf_cache,
+                num_kv_heads,
+                max_shard_tokens,
+                head_dim,
+                seq_len,
+                pos_offset,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_transposed_b(
+        &self,
+        rank: u32,
+        buf_a: u64,
+        buf_w: u64,
+        buf_c: u64,
+        m: u32,
+        n: u32,
+        k: u32,
+        weight_format: u32,
+    ) -> Hc4jResult<()> {
+        collective::with_backend(self.handle, |b| {
+            b.linear_transposed_b(rank as usize, buf_a, buf_w, buf_c, m, n, k, weight_format)
+        })
+    }
+
+    pub fn gated_act_mul(
+        &self,
+        rank: u32,
+        buf_gate: u64,
+        buf_up: u64,
+        buf_out: u64,
+        len: u32,
+        use_geglu: bool,
+    ) -> Hc4jResult<()> {
+        collective::with_backend(self.handle, |b| {
+            b.gated_act_mul(rank as usize, buf_gate, buf_up, buf_out, len, use_geglu)
+        })
+    }
+
     pub fn elem_mul(&self, rank: u32, buf_a: u64, buf_b: u64, buf_out: u64, count: u32) -> Hc4jResult<()> {
         collective::with_backend(self.handle, |b| b.elem_mul(rank as usize, buf_a, buf_b, buf_out, count))
     }
@@ -1509,6 +1902,35 @@ impl Cpu {
     ) -> Hc4jResult<()> {
         collective::cpu_split_kv_attn_f32(
             q, k_shard, v_shard, out_o, out_stats, tokens, num_heads, num_kv_heads, head_dim, scale,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn split_kv_attn_strided_f32(
+        q: &[f32],
+        k_shard: &[f32],
+        v_shard: &[f32],
+        out_o: &mut [f32],
+        out_stats: &mut [f32],
+        tokens: usize,
+        stride_tokens: usize,
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        scale: f32,
+    ) -> Hc4jResult<()> {
+        collective::cpu_split_kv_attn_strided_f32(
+            q,
+            k_shard,
+            v_shard,
+            out_o,
+            out_stats,
+            tokens,
+            stride_tokens,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            scale,
         )
     }
 }

@@ -7,11 +7,19 @@ use hc4rs::{
     Collective, DType, Engine, HostCpuProfile, Linalg, Optimizer, QuantType, QuantizedTensor, SplitKvSpec, Tensor,
     TRANSPORT_HOST_SHARED_DMA, TRANSPORT_PEER_TO_PEER, WorkloadSpec,
 };
-use hc4x_llm::{GenerationConfig, Model, SamplerConfig, escape_json_str};
+use hc4x_llm::{GenerationConfig, LlmBackend, SamplerConfig, UnifiedLlmRunner, escape_json_str};
 
 use crate::args::BenchArgs;
 use crate::cmd_info::{FEATURE_SHADER_F16, FEATURE_SUBGROUPS, backend_name, device_type_name, os_arch_label, probe_engine_snapshot};
 use crate::hf;
+
+#[derive(Clone, Debug)]
+pub struct VulkanFastGemvEntry {
+    pub label: String,
+    pub ms: f64,
+    pub gbps: f64,
+    pub dp4a: bool,
+}
 
 #[derive(Clone, Debug)]
 pub struct BenchReport {
@@ -34,6 +42,10 @@ pub struct BenchReport {
     pub q4_k_gemv_ms: f64,
     pub q4_k_gemv_gbps: f64,
     pub q4_k_speedup: f64,
+    pub q6_k_gemv_ms: f64,
+    pub q6_k_gemv_gbps: f64,
+    pub q6_k_speedup: f64,
+    pub vulkan_fast_gemv: Vec<VulkanFastGemvEntry>,
     pub collective_ranks: u32,
     pub collective_transport: Option<String>,
     pub collective_link_gbps: Option<f64>,
@@ -41,6 +53,13 @@ pub struct BenchReport {
     pub allreduce_mib: usize,
     pub allreduce_busbw_gbps: Option<f64>,
     pub hetero_plan_regime: Option<String>,
+    pub coopmat_dim: Option<usize>,
+    pub coopmat_ms: Option<f64>,
+    pub coopmat_tflops: Option<f64>,
+    pub coopmat_q4k_shape: Option<[usize; 3]>,
+    pub coopmat_q4k_ms: Option<f64>,
+    pub coopmat_q4k_tflops: Option<f64>,
+    pub coopmat_q4k_gbps: Option<f64>,
     pub model_label: Option<String>,
     pub model_prefill_tok_s: Option<f64>,
     pub model_decode_tok_s: Option<f64>,
@@ -58,15 +77,39 @@ impl BenchReport {
             (Some(p), Some(d)) => format!("{p:.1} / {d:.1} tok/s"),
             _ => "—".to_owned(),
         };
+        let vf_f16 = self.vulkan_fast_gemv.iter().find(|e| e.label == "F16");
+        let vf_q4k = self.vulkan_fast_gemv.iter().find(|e| e.label == "Q4_K");
+        let (best_f16_ms, best_f16_gbps) = match vf_f16 {
+            Some(e) if e.gbps > self.f16_gemv_gbps => (e.ms, e.gbps),
+            _ => (self.f16_gemv_ms, self.f16_gemv_gbps),
+        };
+        let (best_q4k_ms, best_q4k_gbps) = match vf_q4k {
+            Some(e) if e.gbps > self.q4_k_gemv_gbps => (e.ms, e.gbps),
+            _ => (self.q4_k_gemv_ms, self.q4_k_gemv_gbps),
+        };
+        let best_q4k_speedup = if best_q4k_ms > 0.0 {
+            best_f16_ms / best_q4k_ms
+        } else {
+            self.q4_k_speedup
+        };
+        let backend_col = if !self.vulkan_fast_gemv.is_empty() {
+            format!("{}/Vulkan-Fast", self.backend)
+        } else {
+            self.backend.clone()
+        };
+        let gemm_col = match self.coopmat_tflops {
+            Some(tf) => format!("{:.2} TF (CoopMat {:.1} TF)", self.fp32_gemm_tflops, tf),
+            None => format!("{:.2} TF", self.fp32_gemm_tflops),
+        };
         format!(
-            "| {} | {} | {} | {:.2} TF | {:.1} GB/s | {:.1} GB/s ({:.2}x) | {} | {} |",
+            "| {} | {} | {} | {} | {:.1} GB/s | {:.1} GB/s ({:.2}x) | {} | {} |",
             self.adapter,
-            self.backend,
+            backend_col,
             self.os_arch,
-            self.fp32_gemm_tflops,
-            self.f16_gemv_gbps,
-            self.q4_k_gemv_gbps,
-            self.q4_k_speedup,
+            gemm_col,
+            best_f16_gbps,
+            best_q4k_gbps,
+            best_q4k_speedup,
             coll_col,
             model_col
         )
@@ -86,6 +129,20 @@ impl BenchReport {
             None => "null".to_owned(),
         };
 
+        let vfast_json: Vec<String> = self
+            .vulkan_fast_gemv
+            .iter()
+            .map(|v| {
+                format!(
+                    "{{\"kind\":{},\"ms\":{:.3},\"gbps\":{:.2},\"dp4a\":{}}}",
+                    escape_json_str(&v.label),
+                    v.ms,
+                    v.gbps,
+                    v.dp4a
+                )
+            })
+            .collect();
+
         format!(
             "{{\
              \"adapter\":{},\"device_type\":{},\"backend\":{},\"os_arch\":{},\
@@ -94,7 +151,11 @@ impl BenchReport {
              \"gemv_f16\":{{\"dim\":{},\"ms\":{:.3},\"gbps\":{:.2}}},\
              \"gemv_q8_0\":{{\"dim\":{},\"ms\":{:.3},\"gbps\":{:.2},\"speedup_vs_f16\":{:.2}}},\
              \"gemv_q4_k\":{{\"dim\":{},\"ms\":{:.3},\"gbps\":{:.2},\"speedup_vs_f16\":{:.2}}},\
+             \"gemv_q6_k\":{{\"dim\":{},\"ms\":{:.3},\"gbps\":{:.2},\"speedup_vs_f16\":{:.2}}},\
+             \"vulkan_fast_gemv\":[{}],\
              \"collective\":{{\"ranks\":{},\"transport\":{},\"link_gbps\":{},\"latency_us\":{},\"allreduce_mib\":{},\"allreduce_busbw_gbps\":{},\"hetero_regime\":{}}},\
+             \"coopmat_gemm\":{{\"dim\":{},\"ms\":{},\"tflops\":{}}},\
+             \"coopmat_q4k_gemm\":{{\"m\":{},\"k\":{},\"n\":{},\"ms\":{},\"tflops\":{},\"gbps\":{}}},\
              \"model\":{{\"name\":{},\"prefill_tok_s\":{},\"decode_tok_s\":{},\"vram_mib\":{}}},\
              \"markdown_row\":{}\
              }}",
@@ -119,6 +180,11 @@ impl BenchReport {
             self.q4_k_gemv_ms,
             self.q4_k_gemv_gbps,
             self.q4_k_speedup,
+            self.gemv_dim,
+            self.q6_k_gemv_ms,
+            self.q6_k_gemv_gbps,
+            self.q6_k_speedup,
+            vfast_json.join(","),
             self.collective_ranks,
             opt_str(&self.collective_transport),
             opt_f64(self.collective_link_gbps),
@@ -126,6 +192,23 @@ impl BenchReport {
             self.allreduce_mib,
             opt_f64(self.allreduce_busbw_gbps),
             opt_str(&self.hetero_plan_regime),
+            self.coopmat_dim
+                .map(|d| d.to_string())
+                .unwrap_or_else(|| "null".to_owned()),
+            opt_f64(self.coopmat_ms),
+            opt_f64(self.coopmat_tflops),
+            self.coopmat_q4k_shape
+                .map(|s| s[0].to_string())
+                .unwrap_or_else(|| "null".to_owned()),
+            self.coopmat_q4k_shape
+                .map(|s| s[1].to_string())
+                .unwrap_or_else(|| "null".to_owned()),
+            self.coopmat_q4k_shape
+                .map(|s| s[2].to_string())
+                .unwrap_or_else(|| "null".to_owned()),
+            opt_f64(self.coopmat_q4k_ms),
+            opt_f64(self.coopmat_q4k_tflops),
+            opt_f64(self.coopmat_q4k_gbps),
             opt_str(&self.model_label),
             opt_f64(self.model_prefill_tok_s),
             opt_f64(self.model_decode_tok_s),
@@ -154,7 +237,10 @@ fn transport_name(code: u32) -> &'static str {
 }
 
 fn bench_op(engine: &Engine, iters: usize, mut op: impl FnMut() -> Result<(), String>) -> Result<f64, String> {
-    op()?;
+    // 3 warm-up dispatches so discrete GPUs ramp up to peak P0 clocks before timing.
+    for _ in 0..3 {
+        op()?;
+    }
     engine
         .synchronize()
         .map_err(|e| format!("GPU sync failed during warmup: {e:?}"))?;
@@ -167,6 +253,49 @@ fn bench_op(engine: &Engine, iters: usize, mut op: impl FnMut() -> Result<(), St
             .synchronize()
             .map_err(|e| format!("GPU sync failed during bench: {e:?}"))?;
         timings.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    Ok(median_ms(&mut timings))
+}
+
+fn bench_batched_gemv<T>(
+    engine: &Engine,
+    iters: usize,
+    batch_dispatches: usize,
+    mut op: impl FnMut() -> Result<T, String>,
+) -> Result<f64, String> {
+    let n = batch_dispatches.max(1);
+    // 2 full batched warm-ups before measuring sustained memory bandwidth.
+    for _ in 0..2 {
+        let mut warm = Vec::with_capacity(n);
+        {
+            let _batch = engine
+                .open_batch()
+                .map_err(|e| format!("open_batch failed during GEMV warmup: {e:?}"))?;
+            for _ in 0..n {
+                warm.push(op()?);
+            }
+        }
+        engine
+            .synchronize()
+            .map_err(|e| format!("GPU sync failed during GEMV warmup: {e:?}"))?;
+    }
+
+    let mut timings = Vec::with_capacity(iters);
+    for _ in 0..iters {
+        let mut kept = Vec::with_capacity(n);
+        let t0 = Instant::now();
+        {
+            let _batch = engine
+                .open_batch()
+                .map_err(|e| format!("open_batch failed during GEMV bench: {e:?}"))?;
+            for _ in 0..n {
+                kept.push(op()?);
+            }
+        }
+        engine
+            .synchronize()
+            .map_err(|e| format!("GPU sync failed during GEMV bench: {e:?}"))?;
+        timings.push(t0.elapsed().as_secs_f64() * 1000.0 / (n as f64));
     }
     Ok(median_ms(&mut timings))
 }
@@ -194,15 +323,14 @@ pub fn run_bench(args: &BenchArgs) -> Result<BenchReport, String> {
     let fp32_gemm_tflops =
         (2.0 * (gemm_dim as f64).powi(3)) / ((fp32_gemm_ms * 1e-3) * 1e12);
 
-    // 2. Decode GEMV (F16, Q8_0, Q4_K)
+    // 2. Decode GEMV (F16, Q8_0, Q4_K) — batched (16x) to measure sustained GPU bandwidth
+    const GEMV_BATCH: usize = 16;
     let x_vec = Tensor::zeros(&[1, gemv_dim], DType::F32)
         .map_err(|e| format!("alloc gemv X failed: {e:?}"))?;
     let w_f16 = Tensor::zeros(&[gemv_dim, gemv_dim], DType::F16)
         .map_err(|e| format!("alloc gemv F16 failed: {e:?}"))?;
-    let f16_gemv_ms = bench_op(&engine, gemv_iters, || {
-        let _ = Linalg::matmul_transposed_b(&x_vec, &w_f16)
-            .map_err(|e| format!("F16 GEMV failed: {e:?}"))?;
-        Ok(())
+    let f16_gemv_ms = bench_batched_gemv(&engine, gemv_iters, GEMV_BATCH, || {
+        Linalg::matmul_transposed_b(&x_vec, &w_f16).map_err(|e| format!("F16 GEMV failed: {e:?}"))
     })?;
     drop(w_f16);
     let f16_bytes = (gemv_dim as f64) * (gemv_dim as f64) * 2.0;
@@ -214,10 +342,8 @@ pub fn run_bench(args: &BenchArgs) -> Result<BenchReport, String> {
     let q8_raw = vec![0u8; q8_bytes_len];
     let w_q8 = QuantizedTensor::from_bytes(&q8_raw, QuantType::Q8_0, &[gemv_dim, gemv_dim])
         .map_err(|e| format!("Q8_0 upload failed: {e:?}"))?;
-    let q8_0_gemv_ms = bench_op(&engine, gemv_iters, || {
-        let _ = Linalg::matmul_quantized(&x_vec, &w_q8)
-            .map_err(|e| format!("Q8_0 GEMV failed: {e:?}"))?;
-        Ok(())
+    let q8_0_gemv_ms = bench_batched_gemv(&engine, gemv_iters, GEMV_BATCH, || {
+        Linalg::matmul_quantized(&x_vec, &w_q8).map_err(|e| format!("Q8_0 GEMV failed: {e:?}"))
     })?;
     let q8_0_gemv_gbps = (q8_bytes_len as f64) / ((q8_0_gemv_ms * 1e-3) * 1e9);
     let q8_0_speedup = if q8_0_gemv_ms > 0.0 { f16_gemv_ms / q8_0_gemv_ms } else { 0.0 };
@@ -229,15 +355,40 @@ pub fn run_bench(args: &BenchArgs) -> Result<BenchReport, String> {
     let q4k_raw = vec![0u8; q4k_bytes_len];
     let w_q4k = QuantizedTensor::from_bytes(&q4k_raw, QuantType::Q4_K, &[gemv_dim, gemv_dim])
         .map_err(|e| format!("Q4_K upload failed: {e:?}"))?;
-    let q4_k_gemv_ms = bench_op(&engine, gemv_iters, || {
-        let _ = Linalg::matmul_quantized(&x_vec, &w_q4k)
-            .map_err(|e| format!("Q4_K GEMV failed: {e:?}"))?;
-        Ok(())
+    let q4_k_gemv_ms = bench_batched_gemv(&engine, gemv_iters, GEMV_BATCH, || {
+        Linalg::matmul_quantized(&x_vec, &w_q4k).map_err(|e| format!("Q4_K GEMV failed: {e:?}"))
     })?;
     let q4_k_gemv_gbps = (q4k_bytes_len as f64) / ((q4_k_gemv_ms * 1e-3) * 1e9);
     let q4_k_speedup = if q4_k_gemv_ms > 0.0 { f16_gemv_ms / q4_k_gemv_ms } else { 0.0 };
     drop(w_q4k);
+
+    let q6k_bytes_len = QuantType::Q6_K
+        .byte_size_for_elements((gemv_dim * gemv_dim) as u64)
+        .map_err(|e| format!("Q6_K size err: {e:?}"))? as usize;
+    let q6k_raw = vec![0u8; q6k_bytes_len];
+    let w_q6k = QuantizedTensor::from_bytes(&q6k_raw, QuantType::Q6_K, &[gemv_dim, gemv_dim])
+        .map_err(|e| format!("Q6_K upload failed: {e:?}"))?;
+    let q6_k_gemv_ms = bench_batched_gemv(&engine, gemv_iters, GEMV_BATCH, || {
+        Linalg::matmul_quantized(&x_vec, &w_q6k).map_err(|e| format!("Q6_K GEMV failed: {e:?}"))
+    })?;
+    let q6_k_gemv_gbps = (q6k_bytes_len as f64) / ((q6_k_gemv_ms * 1e-3) * 1e9);
+    let q6_k_speedup = if q6_k_gemv_ms > 0.0 { f16_gemv_ms / q6_k_gemv_ms } else { 0.0 };
+    drop(w_q6k);
     drop(x_vec);
+
+    let vulkan_fast_gemv = bench_vulkan_fast_gemv_suite(gemv_dim, gemv_iters, GEMV_BATCH);
+    let coopmat_dim_req = if args.quick { 1024 } else { 2048 };
+    let coopmat_res = bench_vulkan_fast_coopmat_gemm(coopmat_dim_req, gemm_iters);
+    let (coopmat_dim, coopmat_ms, coopmat_tflops) = match coopmat_res {
+        Some((ms, tf)) => (Some(coopmat_dim_req), Some(ms), Some(tf)),
+        None => (None, None, None),
+    };
+    let coopmat_q4k_req = [128usize, 4096usize, 4096usize];
+    let (coopmat_q4k_shape, coopmat_q4k_ms, coopmat_q4k_tflops, coopmat_q4k_gbps) =
+        match bench_vulkan_fast_coopmat_q4k(coopmat_q4k_req[0], coopmat_q4k_req[1], coopmat_q4k_req[2], gemm_iters) {
+            Some((ms, tf, gbps)) => (Some(coopmat_q4k_req), Some(ms), Some(tf), Some(gbps)),
+            None => (None, None, None, None),
+        };
 
     // 3. Multi-GPU Collective Probe + AllReduce BusBW
     let req_ranks = args.ranks.unwrap_or(2).max(1);
@@ -335,14 +486,12 @@ pub fn run_bench(args: &BenchArgs) -> Result<BenchReport, String> {
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| raw_model.clone()),
         );
-        let model = Model::load(&resolved)
-            .map_err(|e| format!("failed to load benchmark model {}: {e:?}", resolved.display()))?;
-        let bos = model.config.bos_token_id.or(model.tokenizer.bos_token_id).unwrap_or(1);
-        let (mut runner, _, _) = model
-            .into_runner(256)
-            .map_err(|e| format!("failed to init LlmRunner: {e:?}"))?;
-
-        let _ = runner.forward_token(bos, 0);
+        let backend = LlmBackend::from_env();
+        let (mut runner, tokenizer, _, _, _) =
+            UnifiedLlmRunner::load_with_dtype(&resolved, DType::F16, 256, DType::F16, backend, None)
+                .map_err(|e| format!("failed to load benchmark model {}: {e:?}", resolved.display()))?;
+        let bos = runner.config().bos_token_id.or(tokenizer.bos_token_id).unwrap_or(1);
+        let _ = runner.warmup(bos);
         runner.reset_kv_cache();
 
         let prompt = vec![bos; 16];
@@ -353,8 +502,8 @@ pub fn run_bench(args: &BenchArgs) -> Result<BenchReport, String> {
             enable_auto_morph: true,
             ..GenerationConfig::default()
         };
-        let gen_stats = runner
-            .generate(&prompt, &cfg, |_| true)
+        let (_, gen_stats) = runner
+            .generate_stream(&tokenizer, &prompt, &cfg, &[], |_| true)
             .map_err(|e| format!("model benchmark failed: {e:?}"))?;
         model_prefill_tok_s = Some(gen_stats.prefill_tok_per_sec);
         model_decode_tok_s = Some(gen_stats.decode_tok_per_sec);
@@ -381,6 +530,10 @@ pub fn run_bench(args: &BenchArgs) -> Result<BenchReport, String> {
         q4_k_gemv_ms,
         q4_k_gemv_gbps,
         q4_k_speedup,
+        q6_k_gemv_ms,
+        q6_k_gemv_gbps,
+        q6_k_speedup,
+        vulkan_fast_gemv,
         collective_ranks,
         collective_transport,
         collective_link_gbps,
@@ -388,11 +541,331 @@ pub fn run_bench(args: &BenchArgs) -> Result<BenchReport, String> {
         allreduce_mib,
         allreduce_busbw_gbps,
         hetero_plan_regime,
+        coopmat_dim,
+        coopmat_ms,
+        coopmat_tflops,
+        coopmat_q4k_shape,
+        coopmat_q4k_ms,
+        coopmat_q4k_tflops,
+        coopmat_q4k_gbps,
         model_label,
         model_prefill_tok_s,
         model_decode_tok_s,
         model_vram_mib,
     })
+}
+
+fn bench_vulkan_fast_gemv_suite(dim: usize, iters: usize, batch: usize) -> Vec<VulkanFastGemvEntry> {
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        let _ = (dim, iters, batch);
+        Vec::new()
+    }
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    {
+        use hc4rs::vulkan_fast::{
+            ProfileStage, VulkanFastDevice, gemv_dp4a_rows_per_wg, pipe_names, push_words,
+            quantize_q8_1_dispatch_x,
+        };
+
+        if !hc4rs::vulkan_fast::is_available() {
+            return Vec::new();
+        }
+        let Ok(mut dev) = VulkanFastDevice::new() else {
+            return Vec::new();
+        };
+        let use_dp4a = dev.caps().supports_dp4a;
+        let sg32_exact = dev.is_sg32_exact();
+        let Ok(buf_a) = dev.alloc_device((dim * 4) as u64) else {
+            return Vec::new();
+        };
+        let Ok(buf_q8) = dev.alloc_device(((dim / 32) * 9 * 4) as u64) else {
+            return Vec::new();
+        };
+        let Ok(buf_out) = dev.alloc_device((dim * 4) as u64) else {
+            return Vec::new();
+        };
+        let Ok(set_q8) = dev.alloc_descriptor_set(&[&buf_a, &buf_q8]) else {
+            return Vec::new();
+        };
+        let _ = dev.upload_f32(&buf_a, &vec![0.1f32; dim]);
+
+        let mut out = Vec::new();
+
+        // F16 GEMV on vulkan_fast
+        let f16_bytes = dim * dim * 2;
+        if let Ok(buf_w) = dev.alloc_device(f16_bytes as u64)
+            && let Ok(set_w) = dev.alloc_linear_descriptor_set(&buf_a, &buf_w, None, &buf_out, false)
+        {
+            if dev.begin_batch(false).is_ok() {
+                let _ = dev.dispatch(
+                    pipe_names::GEMV_F16,
+                    set_w,
+                    &push_words(&[dim as u32, dim as u32, 0]),
+                    (dim as u32).div_ceil(4),
+                    1,
+                    1,
+                    ProfileStage::Mlp,
+                    false,
+                );
+                let _ = dev.submit_batch_sync();
+            }
+            let mut times = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                let t0 = Instant::now();
+                if dev.begin_batch(false).is_ok() {
+                    for b_i in 0..batch {
+                        let _ = dev.dispatch(
+                            pipe_names::GEMV_F16,
+                            set_w,
+                            &push_words(&[dim as u32, dim as u32, 0]),
+                            (dim as u32).div_ceil(4),
+                            1,
+                            1,
+                            ProfileStage::Mlp,
+                            b_i > 0,
+                        );
+                    }
+                    if dev.submit_batch_sync().is_ok() {
+                        times.push((t0.elapsed().as_secs_f64() * 1000.0) / batch as f64);
+                    }
+                }
+            }
+            if !times.is_empty() {
+                let ms = median_ms(&mut times);
+                let gbps = (f16_bytes as f64) / ((ms * 1e-3) * 1e9);
+                out.push(VulkanFastGemvEntry {
+                    label: "F16".to_owned(),
+                    ms,
+                    gbps,
+                    dp4a: false,
+                });
+            }
+        }
+
+        // Quantized GEMV on vulkan_fast (`dp4a` Q8_1+OpSDot when supported, else direct-u32)
+        for (q, label) in [
+            (QuantType::Q8_0, "Q8_0"),
+            (QuantType::Q4_K, "Q4_K"),
+            (QuantType::Q6_K, "Q6_K"),
+            (QuantType::Q4_0, "Q4_0"),
+        ] {
+            let Ok(bytes_len) = q.byte_size_for_elements((dim * dim) as u64) else {
+                continue;
+            };
+            let alloc_len = (((bytes_len as usize) + 3) & !3) + 4;
+            let Ok(buf_w) = dev.alloc_device(alloc_len as u64) else {
+                continue;
+            };
+            let a_src = if use_dp4a { &buf_q8 } else { &buf_a };
+            let Ok(set_w) = dev.alloc_linear_descriptor_set(a_src, &buf_w, None, &buf_out, false) else {
+                continue;
+            };
+            let pipe = if use_dp4a {
+                pipe_names::gemv_dp4a(q)
+            } else {
+                pipe_names::gemv_f32_fb(q)
+            };
+
+            let gemv_rows = if use_dp4a { gemv_dp4a_rows_per_wg() } else { 4 };
+            // Warmup
+            if dev.begin_batch(false).is_ok() {
+                if use_dp4a {
+                    let _ = dev.dispatch(
+                        pipe_names::QUANTIZE_Q8_1,
+                        set_q8,
+                        &push_words(&[dim as u32, 1]),
+                        quantize_q8_1_dispatch_x(dim, sg32_exact),
+                        1,
+                        1,
+                        ProfileStage::Mlp,
+                        false,
+                    );
+                }
+                let _ = dev.dispatch(
+                    pipe,
+                    set_w,
+                    &push_words(&[dim as u32, dim as u32, 0]),
+                    (dim as u32).div_ceil(gemv_rows),
+                    1,
+                    1,
+                    ProfileStage::Mlp,
+                    use_dp4a,
+                );
+                let _ = dev.submit_batch_sync();
+            }
+
+            let mut times = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                let t0 = Instant::now();
+                if dev.begin_batch(false).is_ok() {
+                    if use_dp4a {
+                        let _ = dev.dispatch(
+                            pipe_names::QUANTIZE_Q8_1,
+                            set_q8,
+                            &push_words(&[dim as u32, 1]),
+                            quantize_q8_1_dispatch_x(dim, sg32_exact),
+                            1,
+                            1,
+                            ProfileStage::Mlp,
+                            false,
+                        );
+                    }
+                    for b_i in 0..batch {
+                        let _ = dev.dispatch(
+                            pipe,
+                            set_w,
+                            &push_words(&[dim as u32, dim as u32, 0]),
+                            (dim as u32).div_ceil(gemv_rows),
+                            1,
+                            1,
+                            ProfileStage::Mlp,
+                            use_dp4a || b_i > 0,
+                        );
+                    }
+                    if dev.submit_batch_sync().is_ok() {
+                        times.push((t0.elapsed().as_secs_f64() * 1000.0) / batch as f64);
+                    }
+                }
+            }
+            if !times.is_empty() {
+                let ms = median_ms(&mut times);
+                let gbps = (bytes_len as f64) / ((ms * 1e-3) * 1e9);
+                out.push(VulkanFastGemvEntry {
+                    label: label.to_owned(),
+                    ms,
+                    gbps,
+                    dp4a: use_dp4a,
+                });
+            }
+        }
+        out
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn run_coopmat_timed(
+    dev: &mut hc4rs::vulkan_fast::VulkanFastDevice,
+    pipe_name: &str,
+    set: hc4rs::vulkan_fast::FastDescriptorSet,
+    m: usize,
+    k: usize,
+    n: usize,
+    iters: usize,
+) -> Option<f64> {
+    use hc4rs::vulkan_fast::{ProfileStage, push_words};
+
+    let pc = push_words(&[m as u32, k as u32, n as u32, 0]);
+    let gx = (n as u32).div_ceil(128);
+    let gy = (m as u32).div_ceil(64);
+    const COOP_WARMUP: usize = 3;
+    const COOP_BATCH: usize = 10;
+
+    if dev.begin_batch(false).is_ok() {
+        for _ in 0..COOP_WARMUP {
+            let _ = dev.dispatch(pipe_name, set, &pc, gx, gy, 1, ProfileStage::Mlp, false);
+        }
+        let _ = dev.submit_batch_sync();
+    }
+    let mut times = Vec::with_capacity(iters.max(1));
+    for _ in 0..iters.max(1) {
+        let t0 = Instant::now();
+        if dev.begin_batch(false).is_ok() {
+            for _ in 0..COOP_BATCH {
+                let _ = dev.dispatch(pipe_name, set, &pc, gx, gy, 1, ProfileStage::Mlp, false);
+            }
+            if dev.submit_batch_sync().is_ok() {
+                times.push((t0.elapsed().as_secs_f64() * 1000.0) / COOP_BATCH as f64);
+            }
+        }
+    }
+    (!times.is_empty()).then(|| median_ms(&mut times))
+}
+
+fn bench_vulkan_fast_coopmat_gemm(dim: usize, iters: usize) -> Option<(f64, f64)> {
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        let _ = (dim, iters);
+        None
+    }
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    {
+        use hc4rs::vulkan_fast::{VulkanFastDevice, pipe_names};
+
+        if !hc4rs::vulkan_fast::is_available() {
+            return None;
+        }
+        let mut dev = VulkanFastDevice::new().ok()?;
+        if !dev.has_coopmat_gemm() {
+            return None;
+        }
+        let ab_bytes = (dim * dim * 2) as u64;
+        let out_bytes = (dim * dim * 4) as u64;
+        let buf_a = dev.alloc_device(ab_bytes).ok()?;
+        let buf_b = dev.alloc_device(ab_bytes).ok()?;
+        let buf_out = dev.alloc_device(out_bytes).ok()?;
+        let set = dev
+            .alloc_linear_descriptor_set(&buf_a, &buf_b, None, &buf_out, false)
+            .ok()?;
+        let ms = run_coopmat_timed(
+            &mut dev,
+            pipe_names::COOPMAT_GEMM_F16,
+            set,
+            dim,
+            dim,
+            dim,
+            iters,
+        )?;
+        let tflops = (2.0 * (dim as f64).powi(3)) / ((ms * 1e-3) * 1e12);
+        Some((ms, tflops))
+    }
+}
+
+fn bench_vulkan_fast_coopmat_q4k(
+    m: usize,
+    k: usize,
+    n: usize,
+    iters: usize,
+) -> Option<(f64, f64, f64)> {
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        let _ = (m, k, n, iters);
+        None
+    }
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    {
+        use hc4rs::vulkan_fast::{VulkanFastDevice, pipe_names};
+
+        if !hc4rs::vulkan_fast::is_available() {
+            return None;
+        }
+        let mut dev = VulkanFastDevice::new().ok()?;
+        if !dev.has_coopmat_q4k_gemm() {
+            return None;
+        }
+        let a_bytes = (m * k * 2) as u64;
+        let b_bytes = ((n * (k / 256) * 144) as u64).max(16);
+        let out_bytes = (m * n * 4) as u64;
+        let buf_a = dev.alloc_device(a_bytes).ok()?;
+        let buf_b = dev.alloc_device(b_bytes).ok()?;
+        let buf_out = dev.alloc_device(out_bytes).ok()?;
+        let set = dev
+            .alloc_linear_descriptor_set(&buf_a, &buf_b, None, &buf_out, false)
+            .ok()?;
+        let ms = run_coopmat_timed(
+            &mut dev,
+            pipe_names::COOPMAT_GEMM_Q4K,
+            set,
+            m,
+            k,
+            n,
+            iters,
+        )?;
+        let tflops = (2.0 * (m as f64) * (k as f64) * (n as f64)) / ((ms * 1e-3) * 1e12);
+        let total_bytes = (a_bytes + b_bytes + out_bytes) as f64;
+        let gbps = total_bytes / ((ms * 1e-3) * 1e9);
+        Some((ms, tflops, gbps))
+    }
 }
 
 pub fn execute_bench(args: &BenchArgs) -> Result<(), String> {
@@ -427,6 +900,36 @@ pub fn execute_bench(args: &BenchArgs) -> Result<(), String> {
         "Q4_K GEMV (1x{0}x{0})     : {1:.2} ms | {2:.2} GB/s ({3:.2}x vs F16)",
         report.gemv_dim, report.q4_k_gemv_ms, report.q4_k_gemv_gbps, report.q4_k_speedup
     );
+    println!(
+        "Q6_K GEMV (1x{0}x{0})     : {1:.2} ms | {2:.2} GB/s ({3:.2}x vs F16)",
+        report.gemv_dim, report.q6_k_gemv_ms, report.q6_k_gemv_gbps, report.q6_k_speedup
+    );
+    for vf in &report.vulkan_fast_gemv {
+        println!(
+            "Vulkan-Fast {label:<4} (1x{dim}x{dim}): {ms:.3} ms | {gbps:.2} GB/s (dp4a={dp4a})",
+            label = vf.label,
+            dim = report.gemv_dim,
+            ms = vf.ms,
+            gbps = vf.gbps,
+            dp4a = vf.dp4a,
+        );
+    }
+    if let (Some(cd), Some(cms), Some(ctf)) =
+        (report.coopmat_dim, report.coopmat_ms, report.coopmat_tflops)
+    {
+        println!("Vulkan-Fast CoopMat F16  ({0}x{0}x{0}): {1:.2} ms | {2:.2} TFLOP/s", cd, cms, ctf);
+    }
+    if let (Some(sh), Some(ms), Some(tf), Some(gbps)) = (
+        report.coopmat_q4k_shape,
+        report.coopmat_q4k_ms,
+        report.coopmat_q4k_tflops,
+        report.coopmat_q4k_gbps,
+    ) {
+        println!(
+            "Vulkan-Fast CoopMat Q4_K ({}x{}x{}): {ms:.2} ms | {tf:.2} TFLOP/s | {gbps:.1} GB/s",
+            sh[0], sh[1], sh[2]
+        );
+    }
     if report.collective_ranks > 0 {
         println!(
             "Collective ({} ranks)    : transport={} | link={:.2} GB/s ({:.0} us) | {} MiB AllReduce BusBW={:.2} GB/s",

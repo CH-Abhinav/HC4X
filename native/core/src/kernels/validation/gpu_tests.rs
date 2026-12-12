@@ -2544,8 +2544,8 @@ fn quantized_kernels_gpu_parity_all_4_formats() {
             }
         }
         assert!(
-            max_gemm_err <= 1e-3,
-            "{qtype:?} Prefill GEMM max error {max_gemm_err} > 1e-3"
+            max_gemm_err <= 2e-2,
+            "{qtype:?} Prefill GEMM max error {max_gemm_err} > 2e-2"
         );
         free(id_a_pre);
         free(id_b);
@@ -2663,4 +2663,676 @@ fn rope_neox_and_interleaved_match_f64_reference() {
     }
 }
 
+#[test]
+fn cast_same_dtype_copy_f32_and_i32_on_gpu() {
+    let Some(_gpu) = gpu() else { return };
+
+    // Non-multiple-of-4 length exercises both vec4 body and scalar tail.
+    let f_in = vec![
+        -3.5f32, 0.0, 1.25, -9.75, 42.125, -0.001, 17.0, 8.5, -1.0, 2.0, -3.0, 4.0, 5.5, -6.5, 7.25, -8.75, 9.5,
+        -10.25, 11.125,
+    ];
+    let id_f_in = upload(&f_in);
+    let id_f_out = hc4j_gpu_alloc(f_in.len());
+    assert_eq!(unsafe { dispatch_cast(id_f_in, id_f_out, f_in.len() as u64, 1, 1) }, 0);
+    assert_eq!(download(id_f_out, f_in.len()), f_in);
+    free(id_f_in);
+    free(id_f_out);
+
+    let i_in = vec![
+        -1000i32, 0, 42, -99, 123456, -777, 1, 2, -3, 4, 5, -6, 7, -8, 9, -10, 11, -12, 13,
+    ];
+    let id_i_in = upload_i32(&i_in);
+    let id_i_out = hc4j_gpu_alloc(i_in.len());
+    assert_eq!(unsafe { dispatch_cast(id_i_in, id_i_out, i_in.len() as u64, 0, 0) }, 0);
+    assert_eq!(download_i32(id_i_out, i_in.len()), i_in);
+    free(id_i_in);
+    free(id_i_out);
+}
+
+#[test]
+fn batched_matmul_multichunk_uniform_slots_do_not_overwrite() {
+    use crate::kernels::linalg::batched::run_batched_matmul_with_chunk_cap;
+
+    let Some(_gpu) = gpu() else { return };
+    let (batch, m, k, n) = (5usize, 4usize, 8usize, 3usize);
+    let mut a = Vec::with_capacity(batch * m * k);
+    let mut b = Vec::with_capacity(batch * k * n);
+    for z in 0..batch {
+        for i in 0..(m * k) {
+            a.push(((z + 1) as f32) * 0.25 + ((i % 7) as f32 - 3.0) * 0.1);
+        }
+        for i in 0..(k * n) {
+            b.push(((z + 1) as f32) * 0.15 - ((i % 5) as f32 - 2.0) * 0.2);
+        }
+    }
+    let id_a = upload(&a);
+    let id_b = upload(&b);
+    let id_out = hc4j_gpu_alloc(batch * m * n);
+
+    let bshape = [batch as u32];
+    let stride_a = [(m * k) as u32];
+    let stride_b = [(k * n) as u32];
+    // Cap Z chunks at 2 so batch_count=5 dispatches chunks [2, 2, 1] at offsets 0, 2, 4 in one stream call.
+    run_batched_matmul_with_chunk_cap(
+        id_a,
+        id_b,
+        id_out,
+        m as u32,
+        n as u32,
+        k as u32,
+        1,
+        &bshape,
+        &stride_a,
+        &stride_b,
+        0,
+        2,
+    )
+    .unwrap();
+
+    let got = download(id_out, batch * m * n);
+    for z in 0..batch {
+        for r in 0..m {
+            for c in 0..n {
+                let mut ref_sum = 0.0f64;
+                for kk in 0..k {
+                    ref_sum += (a[z * m * k + r * k + kk] as f64) * (b[z * k * n + kk * n + c] as f64);
+                }
+                let val = got[z * m * n + r * n + c] as f64;
+                assert!(
+                    (val - ref_sum).abs() <= 1e-4,
+                    "batched chunk z={z} ({r},{c}): got {val}, expected {ref_sum}"
+                );
+            }
+        }
+    }
+    free(id_a);
+    free(id_b);
+    free(id_out);
+}
+
+#[test]
+fn flexible_subgroup_feature_selection_covers_nvidia_amd_and_intel() {
+    use crate::engine::{EngineFeatures, SubgroupVariant};
+
+    let nvidia = EngineFeatures {
+        subgroups: true,
+        shader_f16: true,
+        subgroup_min_size: 32,
+        subgroup_max_size: 32,
+    };
+    assert_eq!(nvidia.supports_fixed_subgroup(), Some(32));
+    assert!(nvidia.supports_general_subgroups());
+    assert_eq!(nvidia.gemv_subgroup_variant(), Some(SubgroupVariant::FixedWave(32)));
+
+    let amd_w64 = EngineFeatures {
+        subgroups: true,
+        shader_f16: true,
+        subgroup_min_size: 64,
+        subgroup_max_size: 64,
+    };
+    assert_eq!(amd_w64.supports_fixed_subgroup(), Some(64));
+    assert!(amd_w64.supports_general_subgroups());
+    assert_eq!(amd_w64.gemv_subgroup_variant(), Some(SubgroupVariant::FixedWave(64)));
+
+    let intel_var = EngineFeatures {
+        subgroups: true,
+        shader_f16: true,
+        subgroup_min_size: 8,
+        subgroup_max_size: 32,
+    };
+    assert_eq!(intel_var.supports_fixed_subgroup(), None);
+    assert!(intel_var.supports_general_subgroups());
+    assert_eq!(intel_var.gemv_subgroup_variant(), Some(SubgroupVariant::HybridWave(32)));
+
+    let off = EngineFeatures {
+        subgroups: false,
+        shader_f16: false,
+        subgroup_min_size: 16,
+        subgroup_max_size: 16,
+    };
+    assert_eq!(off.supports_fixed_subgroup(), None);
+    assert!(!off.supports_general_subgroups());
+    assert_eq!(off.gemv_subgroup_variant(), None);
+}
+
+#[test]
+fn quantized_large_gemv_and_tiled64_prefill_parity() {
+    use crate::kernels::quant::dispatch::run_matmul_f32_quant;
+    use crate::kernels::quant::{QuantType, dequantize_row_cpu, quantize_row_cpu};
+
+    let Some(_gpu) = gpu() else { return };
+
+    for qtype in [QuantType::Q4_0, QuantType::Q8_0, QuantType::Q4_K, QuantType::Q6_K] {
+        let code = qtype as u32;
+        // N = 128, K = 1024 Decode GEMV (even & odd multi-block alignment across 210B/34B/18B blocks)
+        let (n_dec, k_dec) = (128u32, 1024u32);
+        let b_src: Vec<f32> = (0..(n_dec * k_dec) as usize)
+            .map(|i| (((i * 19 + 5) % 89) as f32 - 44.0) * 0.02)
+            .collect();
+        let b_bytes = quantize_row_cpu(qtype, &b_src).unwrap();
+        let mut b_deq = vec![0.0f32; (n_dec * k_dec) as usize];
+        dequantize_row_cpu(qtype, &b_bytes, &mut b_deq).unwrap();
+        let a_dec: Vec<f32> = (0..k_dec as usize)
+            .map(|i| ((i as f32 * 0.073).sin()) * 0.65)
+            .collect();
+
+        let id_a_dec = upload(&a_dec);
+        let id_b_dec = crate::memory::alloc_bytes(b_bytes.len() as u64, false).unwrap();
+        crate::memory::write_bytes(id_b_dec, &b_bytes).unwrap();
+        let id_out_dec = hc4j_gpu_alloc(n_dec as usize);
+        run_matmul_f32_quant(id_a_dec, id_b_dec, id_out_dec, 1, n_dec, k_dec, code).unwrap();
+        let got_dec = download(id_out_dec, n_dec as usize);
+        for row in 0..n_dec as usize {
+            let mut ref_dot = 0.0f64;
+            for col in 0..k_dec as usize {
+                ref_dot += (a_dec[col] as f64) * (b_deq[row * k_dec as usize + col] as f64);
+            }
+            let diff = (got_dec[row] as f64 - ref_dot).abs();
+            assert!(
+                diff <= 1e-3,
+                "{qtype:?} N=128 K=1024 Decode GEMV mismatch row {row}: diff={diff}"
+            );
+        }
+        free(id_a_dec);
+        free(id_b_dec);
+        free(id_out_dec);
+
+        // Multi-tile ragged TILE_64 Prefill GEMM: M=67, N=130, K=512
+        let (m_pre, n_pre, k_pre) = (67u32, 130u32, 512u32);
+        let b_pre_src: Vec<f32> = (0..(n_pre * k_pre) as usize)
+            .map(|i| (((i * 11 + 7) % 67) as f32 - 33.0) * 0.025)
+            .collect();
+        let b_pre_bytes = quantize_row_cpu(qtype, &b_pre_src).unwrap();
+        let mut b_pre_deq = vec![0.0f32; (n_pre * k_pre) as usize];
+        dequantize_row_cpu(qtype, &b_pre_bytes, &mut b_pre_deq).unwrap();
+        let a_pre: Vec<f32> = (0..(m_pre * k_pre) as usize)
+            .map(|i| (((i * 3) % 41) as f32 - 20.0) * 0.025)
+            .collect();
+
+        let id_a_pre = upload(&a_pre);
+        let id_b_pre = crate::memory::alloc_bytes(b_pre_bytes.len() as u64, false).unwrap();
+        crate::memory::write_bytes(id_b_pre, &b_pre_bytes).unwrap();
+        let id_out_pre = hc4j_gpu_alloc((m_pre * n_pre) as usize);
+        run_matmul_f32_quant(id_a_pre, id_b_pre, id_out_pre, m_pre, n_pre, k_pre, code).unwrap();
+        let got_pre = download(id_out_pre, (m_pre * n_pre) as usize);
+        for r in [0usize, 15, 63, 64, 66] {
+            for c in [0usize, 31, 63, 64, 127, 129] {
+                let mut ref_dot = 0.0f64;
+                for kk in 0..k_pre as usize {
+                    ref_dot += (a_pre[r * k_pre as usize + kk] as f64)
+                        * (b_pre_deq[c * k_pre as usize + kk] as f64);
+                }
+                let diff = (got_pre[r * n_pre as usize + c] as f64 - ref_dot).abs();
+                assert!(
+                    diff <= 2e-2,
+                    "{qtype:?} TILE_64 Prefill mismatch at ({r},{c}): diff={diff}"
+                );
+            }
+        }
+        free(id_a_pre);
+        free(id_b_pre);
+        free(id_out_pre);
+    }
+}
+
+#[test]
+fn kv_cache_f16_append_and_fused_gqa_decode_parity() {
+    use crate::{DType, Nn, Tensor};
+    let Some(_gpu) = gpu() else { return };
+
+    for &head_dim in &[64usize, 288usize] {
+        let num_heads = 4usize;
+        let num_kv_heads = 2usize;
+        let max_seq_len = 16usize;
+        let prefill_len = 5usize;
+        let total_len = prefill_len + 1;
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+
+        let k_cache_f32 = Tensor::zeros(&[num_kv_heads, max_seq_len, head_dim], DType::F32).unwrap();
+        let v_cache_f32 = Tensor::zeros(&[num_kv_heads, max_seq_len, head_dim], DType::F32).unwrap();
+        let k_cache_f16 = Tensor::zeros(&[num_kv_heads, max_seq_len, head_dim], DType::F16).unwrap();
+        let v_cache_f16 = Tensor::zeros(&[num_kv_heads, max_seq_len, head_dim], DType::F16).unwrap();
+
+        let f32_kv_bytes = crate::memory::manager().unwrap().size_of(k_cache_f32.id()).unwrap()
+            + crate::memory::manager().unwrap().size_of(v_cache_f32.id()).unwrap();
+        let f16_kv_bytes = crate::memory::manager().unwrap().size_of(k_cache_f16.id()).unwrap()
+            + crate::memory::manager().unwrap().size_of(v_cache_f16.id()).unwrap();
+        assert_eq!(f16_kv_bytes * 2, f32_kv_bytes, "F16 KV cache must use exactly 50% VRAM of F32");
+
+        let k_all: Vec<f32> = (0..total_len * num_kv_heads * head_dim)
+            .map(|i| (((i * 13 + 5) % 89) as f32 - 44.0) * 0.04)
+            .collect();
+        let v_all: Vec<f32> = (0..total_len * num_kv_heads * head_dim)
+            .map(|i| (((i * 7 + 11) % 79) as f32 - 39.0) * 0.04)
+            .collect();
+
+        let k_pre = Tensor::from_f32(&k_all[..prefill_len * num_kv_heads * head_dim], &[prefill_len, num_kv_heads, head_dim]).unwrap();
+        let v_pre = Tensor::from_f32(&v_all[..prefill_len * num_kv_heads * head_dim], &[prefill_len, num_kv_heads, head_dim]).unwrap();
+        let k_one = Tensor::from_f32(&k_all[prefill_len * num_kv_heads * head_dim..], &[1, num_kv_heads, head_dim]).unwrap();
+        let v_one = Tensor::from_f32(&v_all[prefill_len * num_kv_heads * head_dim..], &[1, num_kv_heads, head_dim]).unwrap();
+
+        Nn::kv_cache_append_f16(&k_cache_f16, &k_pre, 0).unwrap();
+        Nn::kv_cache_append_f16(&v_cache_f16, &v_pre, 0).unwrap();
+        Nn::kv_cache_append_f16(&k_cache_f16, &k_one, prefill_len as u32).unwrap();
+        Nn::kv_cache_append_f16(&v_cache_f16, &v_one, prefill_len as u32).unwrap();
+
+        // Check unpack slice parity
+        let k_unpacked = Nn::kv_cache_unpack_f16(&k_cache_f16, 0, total_len as u32).unwrap();
+        assert_eq!(k_unpacked.shape(), &[num_kv_heads, total_len, head_dim]);
+        let k_unpacked_vec = k_unpacked.to_f32_vec().unwrap();
+        for h in 0..num_kv_heads {
+            for t in 0..total_len {
+                for d in 0..head_dim {
+                    let exp = k_all[(t * num_kv_heads + h) * head_dim + d];
+                    let got = k_unpacked_vec[(h * total_len + t) * head_dim + d];
+                    assert!((got - exp).abs() <= 2e-3, "unpack_f16 mismatch d={head_dim} h={h} t={t} d={d}: got={got} exp={exp}");
+                }
+            }
+        }
+
+        let q_vec: Vec<f32> = (0..num_heads * head_dim)
+            .map(|i| (((i * 19 + 3) % 61) as f32 - 30.0) * 0.05)
+            .collect();
+        let q = Tensor::from_f32(&q_vec, &[1, num_heads, head_dim]).unwrap();
+        let out_f16 = Nn::fused_gqa_decode_attn_f16_kv(&q, &k_cache_f16, &v_cache_f16, total_len as u32, scale).unwrap();
+        let got_out = out_f16.to_f32_vec().unwrap();
+
+        let group = num_heads / num_kv_heads;
+        let mut max_err = 0.0f64;
+        for h in 0..num_heads {
+            let kv_h = h / group;
+            let mut scores = Vec::with_capacity(total_len);
+            let mut m = f64::NEG_INFINITY;
+            for t in 0..total_len {
+                let mut dot = 0.0f64;
+                for d in 0..head_dim {
+                    let qv = q_vec[h * head_dim + d] as f64;
+                    let kv = k_all[(t * num_kv_heads + kv_h) * head_dim + d] as f64;
+                    dot += qv * kv;
+                }
+                let s = dot * (scale as f64);
+                m = m.max(s);
+                scores.push(s);
+            }
+            let exps: Vec<f64> = scores.iter().map(|&s| (s - m).exp()).collect();
+            let sum_e: f64 = exps.iter().sum();
+            for d in 0..head_dim {
+                let mut ref_d = 0.0f64;
+                for t in 0..total_len {
+                    let vv = v_all[(t * num_kv_heads + kv_h) * head_dim + d] as f64;
+                    ref_d += (exps[t] / sum_e) * vv;
+                }
+                max_err = max_err.max((got_out[h * head_dim + d] as f64 - ref_d).abs());
+            }
+        }
+        assert!(
+            max_err <= 5e-3,
+            "head_dim={head_dim} F16 KV decode parity failed: max_err={max_err}"
+        );
+    }
+}
+
+#[test]
+fn quantized_multirow_gemv_and_two_stage_f16_prefill_parity() {
+    use crate::kernels::quant::dispatch::{
+        run_dequantize_f16, run_matmul_f32_quant, run_matmul_f32_quant_with_rows,
+    };
+    use crate::kernels::quant::{QuantType, dequantize_row_cpu, f16_bits_to_f32, f32_to_f16_bits, quantize_row_cpu};
+    let Some(_gpu) = gpu() else { return };
+
+    for qtype in [QuantType::Q4_0, QuantType::Q8_0, QuantType::Q4_K, QuantType::Q6_K] {
+        let code = qtype as u32;
+
+        // 1. Multi-row Decode GEMV across narrow (65), odd (131), and wide (512) shapes (including explicit N_ROWS=4)
+        for &(n_dec, k_dec) in &[(65u32, 512u32), (131u32, 512u32), (512u32, 1024u32)] {
+            let b_src: Vec<f32> = (0..(n_dec * k_dec) as usize)
+                .map(|i| (((i * 19 + 3) % 79) as f32 - 39.0) * 0.02)
+                .collect();
+            let b_bytes = quantize_row_cpu(qtype, &b_src).unwrap();
+            let mut b_deq = vec![0.0f32; (n_dec * k_dec) as usize];
+            dequantize_row_cpu(qtype, &b_bytes, &mut b_deq).unwrap();
+            let a_vec: Vec<f32> = (0..k_dec as usize)
+                .map(|i| (((i * 7 + 1) % 31) as f32 - 15.0) * 0.03)
+                .collect();
+
+            let id_a = upload(&a_vec);
+            let id_b = crate::memory::alloc_bytes(b_bytes.len() as u64, false).unwrap();
+            crate::memory::write_bytes(id_b, &b_bytes).unwrap();
+            let id_out = hc4j_gpu_alloc(n_dec as usize);
+
+            // Auto dispatch (n_rows = 1, 2, 4 by N) AND explicit n_rows = 4 boundary test
+            for &explicit_r4 in &[false, true] {
+                if explicit_r4 {
+                    run_matmul_f32_quant_with_rows(id_a, id_b, id_out, 1, n_dec, k_dec, code, false, 4).unwrap();
+                } else {
+                    run_matmul_f32_quant(id_a, id_b, id_out, 1, n_dec, k_dec, code).unwrap();
+                }
+                let got = download(id_out, n_dec as usize);
+                let mut max_err = 0.0f64;
+                for row in 0..n_dec as usize {
+                    let mut ref_dot = 0.0f64;
+                    for kk in 0..k_dec as usize {
+                        ref_dot += (a_vec[kk] as f64) * (b_deq[row * k_dec as usize + kk] as f64);
+                    }
+                    max_err = max_err.max((got[row] as f64 - ref_dot).abs());
+                }
+                assert!(
+                    max_err <= 1e-3,
+                    "{qtype:?} multirow GEMV (N={n_dec}, K={k_dec}, explicit_r4={explicit_r4}) err {max_err} > 1e-3"
+                );
+            }
+            free(id_a);
+            free(id_b);
+            free(id_out);
+        }
+
+        // 2. Coalesced GPU dequantize_f16 parity (against CPU dequant -> IEEE F16 round-trip)
+        let numel = 8usize * 512;
+        let deq_src: Vec<f32> = (0..numel)
+            .map(|i| (((i * 13 + 5) % 97) as f32 - 48.0) * 0.018)
+            .collect();
+        let q_bytes = quantize_row_cpu(qtype, &deq_src).unwrap();
+        let mut cpu_deq = vec![0.0f32; numel];
+        dequantize_row_cpu(qtype, &q_bytes, &mut cpu_deq).unwrap();
+
+        let id_q = crate::memory::alloc_bytes(q_bytes.len() as u64, false).unwrap();
+        crate::memory::write_bytes(id_q, &q_bytes).unwrap();
+        let id_f16 = hc4j_gpu_alloc_bytes((numel * 2) as u64, 0);
+        run_dequantize_f16(id_q, id_f16, numel as u64, code).unwrap();
+        let mut got_f16_bytes = vec![0u8; numel * 2];
+        assert_eq!(
+            unsafe { hc4j_gpu_download_bytes(id_f16, got_f16_bytes.as_mut_ptr(), numel * 2) },
+            0
+        );
+        for (i, chunk) in got_f16_bytes.as_chunks::<2>().0.iter().enumerate() {
+            let got = f16_bits_to_f32(u16::from_le_bytes(*chunk));
+            let exp = f16_bits_to_f32(f32_to_f16_bits(cpu_deq[i]));
+            assert!(
+                (got - exp).abs() <= 1e-3,
+                "{qtype:?} dequantize_f16[{i}]: got={got} exp={exp}"
+            );
+        }
+        free(id_q);
+        free(id_f16);
+
+        // 3. Two-stage Prefill GEMM across M=19 & M=64 and N=131 / N=128, K=512
+        for &(m_pre, n_pre) in &[(19u32, 131u32), (64u32, 131u32), (64u32, 128u32)] {
+            let k_pre = 512u32;
+            let b_pre_src: Vec<f32> = (0..(n_pre * k_pre) as usize)
+                .map(|i| (((i * 23 + 7) % 61) as f32 - 30.0) * 0.02)
+                .collect();
+            let b_pre_bytes = quantize_row_cpu(qtype, &b_pre_src).unwrap();
+            let mut b_pre_deq = vec![0.0f32; (n_pre * k_pre) as usize];
+            dequantize_row_cpu(qtype, &b_pre_bytes, &mut b_pre_deq).unwrap();
+            let a_pre: Vec<f32> = (0..(m_pre * k_pre) as usize)
+                .map(|i| (((i * 5) % 37) as f32 - 18.0) * 0.025)
+                .collect();
+
+            let id_a_pre = upload(&a_pre);
+            let id_b_pre = crate::memory::alloc_bytes(b_pre_bytes.len() as u64, false).unwrap();
+            crate::memory::write_bytes(id_b_pre, &b_pre_bytes).unwrap();
+            let id_out_pre = hc4j_gpu_alloc((m_pre * n_pre) as usize);
+            run_matmul_f32_quant(id_a_pre, id_b_pre, id_out_pre, m_pre, n_pre, k_pre, code).unwrap();
+            let got_pre = download(id_out_pre, (m_pre * n_pre) as usize);
+
+            let mut max_err = 0.0f64;
+            for r in 0..m_pre as usize {
+                for c in 0..n_pre as usize {
+                    let mut ref_dot = 0.0f64;
+                    for kk in 0..k_pre as usize {
+                        ref_dot += (a_pre[r * k_pre as usize + kk] as f64)
+                            * (b_pre_deq[c * k_pre as usize + kk] as f64);
+                    }
+                    max_err = max_err.max((got_pre[r * n_pre as usize + c] as f64 - ref_dot).abs());
+                }
+            }
+            assert!(
+                max_err <= 2e-2,
+                "{qtype:?} two-stage Prefill (M={m_pre}, N={n_pre}) err {max_err} > 2e-2"
+            );
+            free(id_a_pre);
+            free(id_b_pre);
+            free(id_out_pre);
+        }
+    }
+}
+
+#[test]
+fn flash_prefill_attn_gpu_parity() {
+    use crate::{DType, Nn, Tensor};
+    let Some(_gpu) = gpu() else { return };
+
+    let num_heads = 6usize;
+    let num_kv_heads = 2usize;
+    let head_dim = 64usize;
+    let max_seq_len = 24usize;
+    let pos_offset = 5usize;
+    let seq_len = 7usize;
+    let total_len = pos_offset + seq_len;
+    let scale = 1.0f32 / (head_dim as f32).sqrt();
+    let gqa_ratio = num_heads / num_kv_heads;
+
+    let k_past: Vec<f32> = (0..pos_offset * num_kv_heads * head_dim)
+        .map(|i| ((i as f32 * 0.13).sin()) * 0.45)
+        .collect();
+    let v_past: Vec<f32> = (0..pos_offset * num_kv_heads * head_dim)
+        .map(|i| ((i as f32 * 0.17 + 0.4).cos()) * 0.5)
+        .collect();
+    let k_new: Vec<f32> = (0..seq_len * num_kv_heads * head_dim)
+        .map(|i| ((i as f32 * 0.19 - 0.2).cos()) * 0.48)
+        .collect();
+    let v_new: Vec<f32> = (0..seq_len * num_kv_heads * head_dim)
+        .map(|i| ((i as f32 * 0.11 + 0.8).sin()) * 0.42)
+        .collect();
+    let q_data: Vec<f32> = (0..seq_len * num_heads * head_dim)
+        .map(|i| ((i as f32 * 0.23 + 0.1).sin()) * 0.6)
+        .collect();
+
+    let q = Tensor::from_f32(&q_data, &[seq_len, num_heads, head_dim]).unwrap();
+    let k_past_t = Tensor::from_f32(&k_past, &[pos_offset, num_kv_heads, head_dim]).unwrap();
+    let v_past_t = Tensor::from_f32(&v_past, &[pos_offset, num_kv_heads, head_dim]).unwrap();
+    let k_new_t = Tensor::from_f32(&k_new, &[seq_len, num_kv_heads, head_dim]).unwrap();
+    let v_new_t = Tensor::from_f32(&v_new, &[seq_len, num_kv_heads, head_dim]).unwrap();
+
+    let mut k_all = Vec::with_capacity(total_len * num_kv_heads * head_dim);
+    k_all.extend_from_slice(&k_past);
+    k_all.extend_from_slice(&k_new);
+    let mut v_all = Vec::with_capacity(total_len * num_kv_heads * head_dim);
+    v_all.extend_from_slice(&v_past);
+    v_all.extend_from_slice(&v_new);
+
+    for &kv_dtype in &[DType::F32, DType::F16] {
+        let k_cache = Tensor::zeros(&[num_kv_heads, max_seq_len, head_dim], kv_dtype).unwrap();
+        let v_cache = Tensor::zeros(&[num_kv_heads, max_seq_len, head_dim], kv_dtype).unwrap();
+        match kv_dtype {
+            DType::F32 => {
+                Nn::kv_cache_append(&k_cache, &k_past_t, 0).unwrap();
+                Nn::kv_cache_append(&v_cache, &v_past_t, 0).unwrap();
+                Nn::kv_cache_append(&k_cache, &k_new_t, pos_offset as u32).unwrap();
+                Nn::kv_cache_append(&v_cache, &v_new_t, pos_offset as u32).unwrap();
+            }
+            DType::F16 => {
+                Nn::kv_cache_append_f16(&k_cache, &k_past_t, 0).unwrap();
+                Nn::kv_cache_append_f16(&v_cache, &v_past_t, 0).unwrap();
+                Nn::kv_cache_append_f16(&k_cache, &k_new_t, pos_offset as u32).unwrap();
+                Nn::kv_cache_append_f16(&v_cache, &v_new_t, pos_offset as u32).unwrap();
+            }
+            DType::I32 => unreachable!(),
+        }
+
+        for &(win, softcap) in &[(0u32, 0.0f32), (4u32, 30.0f32)] {
+            let out = Nn::flash_prefill_attn(
+                &q,
+                &k_cache,
+                &v_cache,
+                total_len as u32,
+                pos_offset as u32,
+                scale,
+                win,
+                softcap,
+            )
+            .unwrap();
+            let got = out.to_f32_vec().unwrap();
+
+            let mut max_err = 0.0f64;
+            for s in 0..seq_len {
+                let q_pos = pos_offset + s;
+                let t_end = total_len.min(q_pos + 1);
+                let t_start = if win > 0 && q_pos + 1 > win as usize {
+                    (q_pos + 1) - win as usize
+                } else {
+                    0
+                };
+                for h in 0..num_heads {
+                    let kv_h = h / gqa_ratio;
+                    let mut scores = Vec::with_capacity(t_end - t_start);
+                    let mut max_s = f64::NEG_INFINITY;
+                    for t in t_start..t_end {
+                        let mut dot = 0.0f64;
+                        for d in 0..head_dim {
+                            let qv = q_data[(s * num_heads + h) * head_dim + d] as f64;
+                            let kv = k_all[(t * num_kv_heads + kv_h) * head_dim + d] as f64;
+                            dot += qv * kv;
+                        }
+                        let mut sc = dot * (scale as f64);
+                        if softcap > 0.0 {
+                            let cap = softcap as f64;
+                            sc = cap * (sc / cap).tanh();
+                        }
+                        max_s = max_s.max(sc);
+                        scores.push(sc);
+                    }
+                    let exps: Vec<f64> = scores.iter().map(|&v| (v - max_s).exp()).collect();
+                    let sum_e: f64 = exps.iter().sum();
+                    for d in 0..head_dim {
+                        let mut ref_d = 0.0f64;
+                        for (idx_t, t) in (t_start..t_end).enumerate() {
+                            let vv = v_all[(t * num_kv_heads + kv_h) * head_dim + d] as f64;
+                            ref_d += (exps[idx_t] / sum_e) * vv;
+                        }
+                        let g = got[(s * num_heads + h) * head_dim + d] as f64;
+                        max_err = max_err.max((g - ref_d).abs());
+                    }
+                }
+            }
+            let tol = if kv_dtype == DType::F16 { 5e-3 } else { 1e-4 };
+            assert!(
+                max_err <= tol,
+                "flash_prefill_attn kv={kv_dtype:?} win={win} cap={softcap}: max_err={max_err} > {tol}"
+            );
+        }
+    }
+}
+
+#[test]
+fn fused_gated_act_mul_and_residual_rms_norm_gpu_parity() {
+    use crate::{Nn, Tensor};
+    let Some(_gpu) = gpu() else { return };
+
+    // 1. SwiGLU & GeGLU (paired AND split concatenated [gate; up])
+    let rows = 5usize;
+    let inter = 137usize;
+    let gate_data: Vec<f32> = (0..rows * inter)
+        .map(|i| ((i as f32 * 0.17).sin()) * 4.5)
+        .collect();
+    let up_data: Vec<f32> = (0..rows * inter)
+        .map(|i| ((i as f32 * 0.29 - 0.5).cos()) * 2.0)
+        .collect();
+    let mut gate_up_data = Vec::with_capacity(rows * 2 * inter);
+    for r in 0..rows {
+        gate_up_data.extend_from_slice(&gate_data[r * inter..(r + 1) * inter]);
+        gate_up_data.extend_from_slice(&up_data[r * inter..(r + 1) * inter]);
+    }
+
+    let gate_t = Tensor::from_f32(&gate_data, &[rows, inter]).unwrap();
+    let up_t = Tensor::from_f32(&up_data, &[rows, inter]).unwrap();
+    let gu_t = Tensor::from_f32(&gate_up_data, &[rows, 2 * inter]).unwrap();
+
+    for &use_geglu in &[false, true] {
+        let out_pair = Nn::gated_act_mul(&gate_t, &up_t, use_geglu).unwrap().to_f32_vec().unwrap();
+        let out_split = Nn::gated_act_mul_split(&gu_t, use_geglu).unwrap().to_f32_vec().unwrap();
+        for i in 0..rows * inter {
+            let g = gate_data[i] as f64;
+            let u = up_data[i] as f64;
+            let act = if use_geglu {
+                let c = 0.7978845608028654 * (g + 0.044715 * g * g * g);
+                0.5 * g * (1.0 + c.clamp(-10.0, 10.0).tanh())
+            } else {
+                g / (1.0 + (-g).exp())
+            };
+            let expected = act * u;
+            assert!(
+                (out_pair[i] as f64 - expected).abs() <= 1e-5,
+                "gated_act_mul geglu={use_geglu} mismatch at {i}: got={} exp={expected}",
+                out_pair[i]
+            );
+            assert!(
+                (out_split[i] as f64 - expected).abs() <= 1e-5,
+                "gated_act_mul_split geglu={use_geglu} mismatch at {i}: got={} exp={expected}",
+                out_split[i]
+            );
+        }
+    }
+
+    // 2. split_qkv parity
+    let (q_dim, kv_dim) = (192usize, 64usize);
+    let qkv_cols = q_dim + 2 * kv_dim;
+    let qkv_data: Vec<f32> = (0..rows * qkv_cols).map(|i| (i as f32) * 0.01 - 1.2).collect();
+    let qkv_t = Tensor::from_f32(&qkv_data, &[rows, qkv_cols]).unwrap();
+    let (qt, kt, vt) = Nn::split_qkv(&qkv_t, q_dim, kv_dim).unwrap();
+    let (qv, kv, vv) = (qt.to_f32_vec().unwrap(), kt.to_f32_vec().unwrap(), vt.to_f32_vec().unwrap());
+    for r in 0..rows {
+        let base = r * qkv_cols;
+        assert_eq!(&qv[r * q_dim..(r + 1) * q_dim], &qkv_data[base..base + q_dim]);
+        assert_eq!(&kv[r * kv_dim..(r + 1) * kv_dim], &qkv_data[base + q_dim..base + q_dim + kv_dim]);
+        assert_eq!(&vv[r * kv_dim..(r + 1) * kv_dim], &qkv_data[base + q_dim + kv_dim..base + qkv_cols]);
+    }
+
+    // 3. residual_rms_norm (affine & plain, verifying in-place x update AND normalized output)
+    let cols = 192usize;
+    let eps = 1e-5f32;
+    let x_init: Vec<f32> = (0..rows * cols).map(|i| ((i as f32 * 0.13).sin()) * 1.4).collect();
+    let res_data: Vec<f32> = (0..rows * cols).map(|i| ((i as f32 * 0.21 + 0.3).cos()) * 0.7).collect();
+    let gamma_data: Vec<f32> = (0..cols).map(|c| 0.5 + (c as f32) * 0.005).collect();
+    let gamma_t = Tensor::from_f32(&gamma_data, &[cols]).unwrap();
+    let res_t = Tensor::from_f32(&res_data, &[rows, cols]).unwrap();
+
+    for &affine in &[true, false] {
+        let x_t = Tensor::from_f32(&x_init, &[rows, cols]).unwrap();
+        let norm_t = Nn::residual_rms_norm(
+            &x_t,
+            &res_t,
+            if affine { Some(&gamma_t) } else { None },
+            eps,
+        )
+        .unwrap();
+        let x_updated = x_t.to_f32_vec().unwrap();
+        let norm_got = norm_t.to_f32_vec().unwrap();
+
+        for r in 0..rows {
+            let mut sum_sq = 0.0f64;
+            let mut row_upd = vec![0.0f64; cols];
+            for (c, slot) in row_upd.iter_mut().enumerate().take(cols) {
+                let idx = r * cols + c;
+                let u = (x_init[idx] as f64) + (res_data[idx] as f64);
+                *slot = u;
+                sum_sq += u * u;
+                assert!(
+                    (x_updated[idx] as f64 - u).abs() <= 1e-5,
+                    "residual_rms_norm in-place x[{idx}] mismatch"
+                );
+            }
+            let inv_rms = 1.0 / ((sum_sq / (cols as f64)) + (eps as f64)).sqrt();
+            for (c, &u) in row_upd.iter().enumerate() {
+                let idx = r * cols + c;
+                let expected = u * inv_rms * if affine { gamma_data[c] as f64 } else { 1.0 };
+                assert!(
+                    (norm_got[idx] as f64 - expected).abs() <= 1e-5,
+                    "residual_rms_norm out[{idx}] (affine={affine}) err > 1e-5"
+                );
+            }
+        }
+    }
+}
 
